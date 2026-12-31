@@ -59,7 +59,7 @@ jobs:
           cd app/build/outputs/apk/release
           sha256sum RecordCompanion.apk > RecordCompanion.apk.sha256
           cp ../../../../../client/build/outputs/aar/client-release.aar record-companion-client.aar
-          cp ../../../../../demo/build/outputs/apk/debug/demo-debug.apk RecordCompanion-demo.apk
+          cp ../../../../../demo/build/outputs/apk/debug/demo-debug.apk "demo-test(for dev only).apk"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -71,8 +71,8 @@ jobs:
       - name: Upload demo APK
         uses: actions/upload-artifact@v4
         with:
-          name: RecordCompanion-demo
-          path: app/build/outputs/apk/release/RecordCompanion-demo.apk
+          name: demo-test-for-dev-only
+          path: app/build/outputs/apk/release/demo-test(for dev only).apk
           if-no-files-found: error
 
       - name: Upload release APK & client AAR
@@ -116,7 +116,7 @@ jobs:
             app/build/outputs/apk/release/RecordCompanion.apk
             app/build/outputs/apk/release/RecordCompanion.apk.sha256
             app/build/outputs/apk/release/record-companion-client.aar
-            app/build/outputs/apk/release/RecordCompanion-demo.apk
+            app/build/outputs/apk/release/demo-test(for dev only).apk
 
       - name: Publish latest GitHub Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -130,4 +130,4 @@ jobs:
             app/build/outputs/apk/release/RecordCompanion.apk
             app/build/outputs/apk/release/RecordCompanion.apk.sha256
             app/build/outputs/apk/release/record-companion-client.aar
-            app/build/outputs/apk/release/RecordCompanion-demo.apk
+            app/build/outputs/apk/release/demo-test(for dev only).apk
