@@ -1,14 +1,12 @@
-# Integrating with Record Companion
+# Connecting Your Dialer to Record Companion
 
-Record Companion (`com.grinch.rivorecorder`) lets any user-authorized dialer or phone app control call recording, sync settings, receive push state/error updates, and pull finished `.ogg` recordings.
+Record Companion (`com.grinch.rivorecorder`) provides a Kotlin client library (`io.github.user-grinch:record-companion-client`) that wraps authorization, service binding, push callbacks, and recording file transfer.
 
-See `:demo` ([DemoActivity.kt](demo/src/main/java/com/grinch/rivorecorder/demo/DemoActivity.kt)) for a complete working example.
+See [DemoActivity.kt](demo/src/main/java/com/grinch/rivorecorder/demo/DemoActivity.kt) for a full working example.
 
----
+## Setup
 
-## Option 1: Client Library (Recommended)
-
-### Gradle (Maven Central)
+Add the dependency from Maven Central:
 
 ```kotlin
 dependencies {
@@ -16,7 +14,7 @@ dependencies {
 }
 ```
 
-### Or Git Submodule (`includeBuild`)
+Or use this repo as a Git submodule with `includeBuild`:
 
 ```kotlin
 // settings.gradle.kts
@@ -28,9 +26,11 @@ includeBuild("external/RecordCompanion") {
 }
 ```
 
-The `:client` library automatically merges `<queries><package android:name="com.grinch.rivorecorder" /></queries>`, bundles `IRivoRecorderService.aidl` + `IRecorderCallback.aidl`, and adds consumer R8 keep rules.
+The library automatically merges `<queries><package android:name="com.grinch.rivorecorder" /></queries>` and R8 keep rules into your app.
 
-### Usage
+## Usage
+
+### 1. Request access and bind
 
 ```kotlin
 val client = RecordCompanionClient(context)
@@ -44,17 +44,23 @@ val accessLauncher = registerForActivityResult(
     }
 }
 
-// 1. Request one-time user consent (pinned by package + active APK SHA-256)
 if (client.isInstalled()) {
     accessLauncher.launch(client.createRequestAccessIntent())
 }
+```
 
-// 2. Observe push state and events (no polling needed)
+If your app and active signing certificate are already approved, `REQUEST_ACCESS` returns `RESULT_OK` immediately without showing a dialog.
+
+### 2. Observe push state and events
+
+```kotlin
 lifecycleScope.launch {
     client.recordingState.collect { snapshot ->
         // snapshot.state: IDLE, RECORDING, FINALIZING
+        // snapshot.durationMs, snapshot.activeFileName
     }
 }
+
 lifecycleScope.launch {
     client.events.collect { event ->
         when (event) {
@@ -64,25 +70,26 @@ lifecycleScope.launch {
         }
     }
 }
+```
 
-// 3. Control recording & sync config (all suspend on Dispatchers.IO)
-client.syncConfig(RecorderConfig(autoRecordEnabled = true, exactCallTracking = true))
+### 3. Sync settings and control recordings
+
+All client methods suspend on `Dispatchers.IO`:
+
+```kotlin
+client.syncConfig(
+    RecorderConfig(
+        autoRecordEnabled = true,
+        exactCallTracking = true,
+        afterCallNotification = false,
+        autoDeleteShortSec = 0,
+        autoDeleteDays = 0,
+    )
+)
+
 val code = client.startRecording(phoneNumber, contactName, isIncoming)
 val stagedFile = client.stopRecording()
 client.skipCurrentCall()
-
-// 4. Pull staged recording
-suspend fun pullRecording(client: RecordCompanionClient, name: String) {
-    client.openRecordingFd(name)?.use { pfd ->
-        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-            // Copy bytes into your dialer's storage / MediaStore
-        }
-    }
-    client.deleteRecordingByName(name)
-}
-
-// 5. Release when done
-client.close()
 ```
 
 If `client.isAdbConnected()` is `false` or `startRecording(...)` returns `-2`, open the companion UI so the user can finish Wireless Debugging setup:
@@ -91,47 +98,46 @@ If `client.isAdbConnected()` is `false` or `startRecording(...)` returns `-2`, o
 context.startActivity(client.createOpenRecorderIntent())
 ```
 
----
+### 4. Pull staged recordings
 
-## Option 2: Direct AIDL (without `:client`)
+```kotlin
+suspend fun pullRecording(client: RecordCompanionClient, name: String) {
+    client.openRecordingFd(name)?.use { pfd ->
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            // Copy bytes into your app's storage / MediaStore
+        }
+    }
+    client.deleteRecordingByName(name)
+}
+```
 
-If you prefer not to add a dependency:
-1. Add `<queries><package android:name="com.grinch.rivorecorder" /></queries>` to `AndroidManifest.xml`.
-2. Copy `IRivoRecorderService.aidl` and `IRecorderCallback.aidl` from `client/src/main/aidl/com/grinch/rivorecorder/aidl/` into the same package path and enable `buildFeatures { aidl = true }`.
-3. Launch `com.grinch.rivorecorder.action.REQUEST_ACCESS` (`setPackage("com.grinch.rivorecorder")`) with `startActivityForResult`.
-4. Bind to `com.grinch.rivorecorder` / `com.grinch.rivorecorder.service.RivoRecorderService` (`action = com.grinch.rivorecorder.action.BIND_RECORDER`) and call `registerCallback(...)`.
-
----
+Call `client.close()` when your dialer is done with the client.
 
 ## Security & Multi-Dialer Behavior
 
-- **Per-app consent & cert pinning:** `RequestAccessActivity` verifies the caller via `Activity.getCallingPackage()`, protects the dialog against tapjacking (`setHideOverlayWindows` + `filterTouchesWhenObscured`), and pins the caller's active APK SHA-256 certificate (`apkContentsSigners`). Every Binder transaction checks both package name and certificate.
-- **Revocation:** Users can revoke any authorized app in **Record Companion -> Settings -> Authorized apps**.
-- **Session ownership:** Manual recordings started via `startRecording(...)` are owned by the calling UID. Another authorized dialer cannot overwrite metadata, stop, or skip an active session owned by a different app.
-- **Broadcasts & staging:** `com.grinch.rivorecorder.STATUS_CHANGED` is sent explicitly (`setPackage`) to every authorized app. Only the active default dialer (`ROLE_DIALER`) should call `syncConfig(...)` and `deleteRecordingByName(...)`; secondary authorized apps (e.g. backup tools) should read via `openRecordingFd` without deleting, or rely on **Settings -> External sync folder (SAF)**.
-- **Backward compatibility:** Contract v3 (`registerCallback`, `unregisterCallback`) is appended at the end of `IRivoRecorderService.aidl` so older clients and companions continue working without changes.
+- **Consent & cert pinning:** `RequestAccessActivity` reads the caller package strictly from `Activity.getCallingPackage()`, blocks overlays/tapjacking, and pins the caller's active APK SHA-256 certificate (`apkContentsSigners`). Every Binder call verifies both package name and certificate.
+- **Revocation:** Users can revoke any authorized app at any time in **Record Companion -> Settings -> Authorized apps**.
+- **Session ownership:** Manual recordings started via `startRecording(...)` belong to the calling UID. Another authorized dialer cannot overwrite metadata, stop, or skip a session owned by a different app.
+- **Multiple dialers:** `STATUS_CHANGED` is sent explicitly (`setPackage`) to every authorized app. Only the active default dialer (`ROLE_DIALER`) should call `syncConfig(...)` and `deleteRecordingByName(...)`; secondary apps (e.g. backup tools) should read via `openRecordingFd` without deleting, or rely on **Settings -> External sync folder (SAF)**.
 
----
-
-## AIDL Method Reference
+## Client API Reference
 
 | Method | Returns | Description |
 |---|---|---|
-| `isAdbConnected()` | `boolean` | `true` when the shell capture daemon is running. |
-| `isRecording()` | `boolean` | `true` while a recording is active. |
-| `startRecording(phone, name, isIncoming)` | `int` | `0` = started, `-1` = refused / busy, `-2` = daemon offline. |
+| `isInstalled()` / `installedVersionCode()` | `Boolean` / `Long` | Checks if Record Companion is installed and its version code. |
+| `createRequestAccessIntent()` | `Intent` | Opens the one-time user consent dialog. |
+| `createOpenRecorderIntent()` | `Intent` | Opens Record Companion setup/settings UI. |
+| `bind()` / `unbind()` / `close()` | `Boolean` / `Unit` | Manages the service connection, push callback, and broadcast receiver. |
+| `isAdbConnected()` | `Boolean` | `true` when the shell capture daemon is running. |
+| `isRecording()` / `getRecordingDurationMs()` | `Boolean` / `Long` | Active recording status and elapsed duration. |
+| `startRecording(phone, name, isIncoming)` | `Int` | `0` = started, `-1` = refused/busy, `-2` = daemon offline. |
 | `stopRecording()` | `String?` | Stops recording and returns the staged filename. |
-| `getRecordingDurationMs()` | `long` | Elapsed recording duration in ms. |
-| `getActiveBackend()` | `String` | `"SHELL_ADB"`. |
-| `isAutoRecordEnabled()` / `setAutoRecordEnabled(b)` | `boolean` / `void` | Gets or sets auto-record mode. |
-| `syncConfig(...)` | `void` | Syncs auto-record, exact tracking, notification, and retention settings. |
-| `skipCurrentCall()` | `void` | Skips recording the active call. |
-| `getSetupStepCode()` | `int` | Current setup step ordinal. |
-| `isOemBackgroundReady()` / `getOemReadinessSummary()` | `boolean` / `String` | OEM battery/background readiness status. |
-| `restartDaemon()` | `boolean` | Restarts the shell capture daemon. |
-| `listRecordingNames()` | `String[]` | Lists staged `.ogg` filenames. |
-| `openRecordingFd(fileName)` | `ParcelFileDescriptor?` | Read-only FD for a staged recording. Always close it. |
-| `deleteRecordingByName(fileName)` | `boolean` | Deletes a staged recording. |
-| `cleanupOlderThanDays(days)` | `int` | Deletes recordings older than `days`. |
-| `getLiveAudioLevel()` | `int` | Live meter level (`0..1000`) while recording. |
-| `registerCallback(cb)` / `unregisterCallback(cb)` | `void` | Subscribes to push `onStateChanged`, `onRecordingReady`, and `onError` callbacks. |
+| `skipCurrentCall()` | `Boolean` | Skips recording the active call. |
+| `syncConfig(config)` / `setAutoRecordEnabled(b)` | `Boolean` | Syncs recording preferences and retention rules. |
+| `getSetupStepCode()` / `isOemBackgroundReady()` | `Int` / `Boolean` | Companion setup step and OEM background readiness. |
+| `getOemReadinessSummary()` / `restartDaemon()` | `String` / `Boolean` | OEM readiness summary and daemon restart. |
+| `listRecordingNames()` | `List<String>` | Lists staged `.ogg` filenames. |
+| `openRecordingFd(name)` | `ParcelFileDescriptor?` | Read-only FD for a staged recording. Always close it. |
+| `deleteRecordingByName(name)` | `Boolean` | Deletes a staged recording after import. |
+| `cleanupOlderThanDays(days)` | `Int` | Deletes recordings older than `days`. |
+| `getLiveAudioLevel()` | `Int` | Live audio meter level (`0..1000`) while recording. |
