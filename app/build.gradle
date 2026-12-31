@@ -1,0 +1,165 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+def versionPropsFile = file("version.properties")
+def versionProps = new Properties()
+if (versionPropsFile.exists()) {
+    versionPropsFile.withInputStream { versionProps.load(it) }
+}
+def storedVersionCode = (versionProps.getProperty("VERSION_CODE") ?: "5") as int
+def ciBuildNumberStr = System.getenv("BUILD_NUMBER") ?: System.getenv("GITHUB_RUN_NUMBER")
+def buildNumber = (ciBuildNumberStr ?: "0") as int
+def isReleasePackagingTask = gradle.startParameter.taskNames.any { task ->
+    def lower = task.toLowerCase(Locale.ROOT)
+    lower.contains("assemblerelease") || lower.contains("bundlerelease")
+}
+def resolvedVersionCode = storedVersionCode
+if (ciBuildNumberStr != null && !ciBuildNumberStr.trim().isEmpty()) {
+    resolvedVersionCode = Math.max(storedVersionCode, 5 + buildNumber)
+} else if (isReleasePackagingTask) {
+    resolvedVersionCode = storedVersionCode + 1
+    versionProps.setProperty("VERSION_CODE", resolvedVersionCode.toString())
+    versionPropsFile.withOutputStream { versionProps.store(it, "Auto-incremented on release builds") }
+}
+def baseVersionName = "1.2"
+def explicitVersionName = System.getenv("RECORDER_VERSION_NAME")?.trim()
+def resolvedVersionName = (explicitVersionName != null && !explicitVersionName.isEmpty())
+    ? explicitVersionName
+    : ((ciBuildNumberStr != null && !ciBuildNumberStr.trim().isEmpty())
+        ? "${baseVersionName}.${buildNumber}"
+        : "${baseVersionName}.0")
+
+android {
+    namespace = 'com.grinch.rivorecorder'
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "com.grinch.rivorecorder"
+        minSdk = 31
+        targetSdk = 37
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    signingConfigs {
+        release {
+            def envKs = System.getenv("KEYSTORE_PATH")
+            def localKs = rootProject.file("keystore/release.jks")
+            def resolvedKs = envKs ? file(envKs) : localKs
+            def resolvedStorePass = System.getenv("KEYSTORE_PASSWORD")
+            def resolvedKeyAlias = System.getenv("KEY_ALIAS")
+            def resolvedKeyPass = System.getenv("KEY_PASSWORD") ?: resolvedStorePass
+
+            if (resolvedKs.exists() && resolvedStorePass && resolvedKeyAlias && resolvedKeyPass) {
+                storeFile = resolvedKs
+                storePassword = resolvedStorePass
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPass
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = true
+            shrinkResources = true
+            debuggable = false
+            signingConfig = signingConfigs.release.storeFile != null ? signingConfigs.release : signingConfigs.debug
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+        debug {
+            signingConfig = signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
+    }
+
+    buildFeatures {
+        aidl = true
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += [
+                "META-INF/versions/9/OSGI-INF/**",
+                "org/bouncycastle/pqc/**",
+                "org/bouncycastle/x509/CertPathReviewerMessages*",
+                "org/bouncycastle/pkix/CertPathReviewerMessages*"
+            ]
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        def suffix = variant.buildType.equalsIgnoreCase("debug") ? "-debug" : ""
+        variant.outputs.each { output ->
+            if (output instanceof com.android.build.api.variant.impl.VariantOutputImpl) {
+                output.outputFileName.set("RecordCompanion${suffix}.apk")
+            }
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.7'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
+    implementation 'androidx.activity:activity-compose:1.10.1'
+
+    def composeBom = platform('androidx.compose:compose-bom:2026.03.01')
+    implementation composeBom
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.ui:ui-graphics'
+    implementation 'androidx.compose.ui:ui-tooling-preview'
+    implementation 'androidx.compose.material3:material3:1.5.0-alpha18'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material:material-icons-extended'
+
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1'
+
+    implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
+    implementation 'org.bouncycastle:bcprov-jdk15to18:1.81'
+    implementation 'org.bouncycastle:bcpkix-jdk15to18:1.81'
+    implementation 'org.conscrypt:conscrypt-android:2.7.0'
+
+    testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.register('buildShellServer', Exec) {
+    def shellDir = rootProject.file("shellserver")
+    workingDir shellDir
+    commandLine "./build.sh"
+    environment "ANDROID_PLATFORM", "36"
+    environment "BUILD_TOOLS", "36.0.0"
+    inputs.dir(new File(shellDir, "src")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(new File(shellDir, "build.sh")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(new File(shellDir, "proguard-rules.pro")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.property("androidPlatform", "36")
+    inputs.property("buildTools", "36.0.0")
+    outputs.file(new File(shellDir, "jemrec-capture.jar"))
+}
+
+tasks.register('copyShellServer', Copy) {
+    dependsOn 'buildShellServer'
+    from file("${rootProject.projectDir}/shellserver/jemrec-capture.jar")
+    into file("${projectDir}/src/main/assets")
+}
+
+preBuild.dependsOn copyShellServer

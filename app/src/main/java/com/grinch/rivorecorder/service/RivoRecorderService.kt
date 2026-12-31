@@ -1,0 +1,786 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package com.grinch.rivorecorder.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.util.Log
+import com.grinch.rivorecorder.MainActivity
+import com.grinch.rivorecorder.R
+import com.grinch.rivorecorder.aidl.IRivoRecorderService
+import com.grinch.rivorecorder.calls.RecorderSettings
+import com.grinch.rivorecorder.daemon.DaemonClient
+import com.grinch.rivorecorder.daemon.DaemonLauncher
+import com.grinch.rivorecorder.setup.Setup
+import com.grinch.rivorecorder.system.OemReadinessHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class RivoRecorderService : Service() {
+
+    companion object {
+        private const val TAG = "RivoRecorderService"
+        private const val CHANNEL_ID = "rivo_call_recording"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_BIND_RECORDER = "com.grinch.rivorecorder.action.BIND_RECORDER"
+        const val ACTION_CALL_STARTED = "com.grinch.rivorecorder.CALL_STARTED"
+        const val ACTION_CALL_ENDED = "com.grinch.rivorecorder.CALL_ENDED"
+        const val ACTION_CABLE = "com.grinch.rivorecorder.CABLE"
+        const val ACTION_BACKGROUND_KILLED = "com.grinch.rivorecorder.BACKGROUND_KILLED"
+        const val ACTION_MESSAGE_STARTED = "com.grinch.rivorecorder.MESSAGE_STARTED"
+        const val ACTION_MESSAGE_TAKEN = "com.grinch.rivorecorder.MESSAGE_TAKEN"
+        const val ACTION_RECONNECT_DAEMON = "com.grinch.rivorecorder.action.RECONNECT_DAEMON"
+        private const val WATCHDOG_CHANNEL_ID = "rivo_recorder_watchdog"
+        private const val WATCHDOG_NOTIFICATION_ID = 1002
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeForegroundTasks = AtomicInteger(0)
+    private val reconcileInFlight = AtomicBoolean(false)
+    private val sessionLock = Any()
+
+    private data class CallSessionSnapshot(
+        val incoming: Boolean,
+        val phoneNumber: String?,
+        val contactName: String?,
+        val recfile: String?,
+        val skipped: Boolean,
+    )
+
+    @Volatile
+    private var isRecordingActive = false
+
+    @Volatile
+    private var recordingStartTime = 0L
+
+    @Volatile
+    private var activeCallIncoming = false
+
+    @Volatile
+    private var activeCallPhoneNumber: String? = null
+
+    @Volatile
+    private var activeCallContactName: String? = null
+
+    @Volatile
+    private var currentRecfile: String? = null
+
+    @Volatile
+    private var skipRequestedForActiveCall = false
+
+    @Volatile
+    private var activeSessionOwnerUid = 0
+
+    @Volatile
+    private var latestStartId = 0
+
+    @Volatile
+    private var activeNotificationText: String? = null
+
+    @Volatile
+    private var recordingChannelCreated = false
+
+    @Volatile
+    private var watchdogChannelCreated = false
+
+    private val binder = object : IRivoRecorderService.Stub() {
+        override fun onTransact(
+            code: Int,
+            data: android.os.Parcel,
+            reply: android.os.Parcel?,
+            flags: Int
+        ): Boolean {
+            if (code != INTERFACE_TRANSACTION && code != PING_TRANSACTION) {
+                CallerVerifier.enforceAuthorizedCaller(this@RivoRecorderService)
+            }
+            return super.onTransact(code, data, reply, flags)
+        }
+
+        override fun isAdbConnected(): Boolean {
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(2_000L) {
+                        DaemonLauncher.isRunningConfirmed(this@RivoRecorderService)
+                    } ?: false
+                }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        override fun isRecording(): Boolean = synchronized(sessionLock) { isRecordingActive }
+
+        override fun startRecording(phoneNumber: String?, contactName: String?, isIncoming: Boolean): Int {
+            val callerUid = Binder.getCallingUid()
+            Log.i(TAG, "AIDL startRecording: uid=$callerUid, incoming=$isIncoming, hasNumber=${!phoneNumber.isNullOrBlank()}")
+            synchronized(sessionLock) {
+                if (isRecordingActive && activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
+                    Log.w(TAG, "AIDL startRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    return -1
+                }
+                skipRequestedForActiveCall = false
+                activeSessionOwnerUid = callerUid
+                activeCallIncoming = isIncoming
+                activeCallPhoneNumber = phoneNumber?.ifBlank { null }
+                activeCallContactName = contactName?.ifBlank { null }
+            }
+
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(8_000L) {
+                        if (!DaemonLauncher.isRunningConfirmed(this@RivoRecorderService)) {
+                            Log.w(TAG, "AIDL startRecording failed: daemon not running")
+                            synchronized(sessionLock) {
+                                isRecordingActive = false
+                                activeSessionOwnerUid = 0
+                            }
+                            return@withTimeoutOrNull -2
+                        }
+
+                        DaemonClient.syncMode(this@RivoRecorderService)
+                        DaemonClient.syncTracking(
+                            this@RivoRecorderService,
+                            RecorderSettings.isExactCallTracking(this@RivoRecorderService)
+                        )
+
+                        val recfile = DaemonClient.startOnDemand(this@RivoRecorderService)
+                        if (recfile != null) {
+                            val title = synchronized(sessionLock) {
+                                currentRecfile = recfile
+                                if (!isRecordingActive) {
+                                    recordingStartTime = SystemClock.elapsedRealtime()
+                                }
+                                isRecordingActive = true
+                                val label = activeCallContactName ?: activeCallPhoneNumber ?: ""
+                                recordingText(label)
+                            }
+                            showRecordingNotification(title)
+                            0
+                        } else {
+                            Log.w(TAG, "AIDL startRecording refused by daemon (no active call or mode off)")
+                            synchronized(sessionLock) {
+                                if (!isRecordingActive) {
+                                    recordingStartTime = 0L
+                                    activeSessionOwnerUid = 0
+                                }
+                            }
+                            -1
+                        }
+                    } ?: -1
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "AIDL startRecording error", e)
+                -1
+            }
+        }
+
+        override fun stopRecording(): String? {
+            val callerUid = Binder.getCallingUid()
+            Log.i(TAG, "AIDL stopRecording: uid=$callerUid")
+            val snapshot = synchronized(sessionLock) {
+                if (isRecordingActive && activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
+                    Log.w(TAG, "AIDL stopRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    return null
+                }
+                val snap = CallSessionSnapshot(
+                    incoming = activeCallIncoming,
+                    phoneNumber = activeCallPhoneNumber,
+                    contactName = activeCallContactName,
+                    recfile = currentRecfile,
+                    skipped = skipRequestedForActiveCall,
+                )
+                isRecordingActive = false
+                recordingStartTime = 0L
+                currentRecfile = null
+                activeCallPhoneNumber = null
+                activeCallContactName = null
+                skipRequestedForActiveCall = false
+                activeSessionOwnerUid = 0
+                snap
+            }
+            dismissNotification()
+
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(12_000L) {
+                        val stoppedRecfile = DaemonClient.stopRecording(this@RivoRecorderService)
+                            ?: snapshot.recfile
+                        var stagedFileName: String? = null
+                        if (!stoppedRecfile.isNullOrBlank()) {
+                            val outcome = RecordingCollector.collect(
+                                context = this@RivoRecorderService,
+                                recfile = stoppedRecfile,
+                                incoming = snapshot.incoming,
+                                knownPhone = snapshot.phoneNumber,
+                                knownContact = snapshot.contactName,
+                                runRetentionCleanup = false,
+                            )
+                            if (outcome != null) {
+                                stagedFileName = outcome.fileName
+                            }
+                        }
+                        stagedFileName
+                    }
+                }.also {
+                    scope.launch {
+                        runCatching { RecorderSettings.runRetentionCleanup(this@RivoRecorderService) }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "AIDL stopRecording error", e)
+                null
+            }
+        }
+
+        override fun getRecordingDurationMs(): Long {
+            return synchronized(sessionLock) {
+                if (isRecordingActive && recordingStartTime > 0L) {
+                    SystemClock.elapsedRealtime() - recordingStartTime
+                } else 0L
+            }
+        }
+
+        override fun getActiveBackend(): String = "SHELL_ADB"
+
+        override fun isAutoRecordEnabled(): Boolean =
+            RecorderSettings.isAutoRecordEnabled(this@RivoRecorderService)
+
+        override fun setAutoRecordEnabled(enabled: Boolean) {
+            RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, enabled)
+            DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, enabled)
+            scope.launch {
+                runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
+            }
+        }
+
+        override fun syncConfig(
+            autoRecordEnabled: Boolean,
+            exactCallTracking: Boolean,
+            afterCallNotification: Boolean,
+            autoDeleteShortSec: Int,
+            autoDeleteDays: Int
+        ) {
+            RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
+            DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
+            RecorderSettings.setExactCallTracking(this@RivoRecorderService, exactCallTracking)
+            RecorderSettings.setAfterCallNotification(this@RivoRecorderService, afterCallNotification)
+            RecorderSettings.setAutoDeleteShortSec(this@RivoRecorderService, autoDeleteShortSec)
+            RecorderSettings.setAutoDeleteDays(this@RivoRecorderService, autoDeleteDays)
+
+            scope.launch {
+                runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
+                runCatching { DaemonClient.syncTracking(this@RivoRecorderService, exactCallTracking) }
+            }
+        }
+
+        override fun skipCurrentCall() {
+            val callerUid = Binder.getCallingUid()
+            Log.i(TAG, "AIDL skipCurrentCall: uid=$callerUid")
+            synchronized(sessionLock) {
+                if (activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
+                    Log.w(TAG, "AIDL skipCurrentCall refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    return
+                }
+                skipRequestedForActiveCall = true
+                isRecordingActive = false
+                recordingStartTime = 0L
+                currentRecfile = null
+                activeNotificationText = null
+                activeSessionOwnerUid = 0
+            }
+            dismissNotification()
+            scope.launch {
+                runCatching { DaemonClient.skipCurrentCall(this@RivoRecorderService) }
+            }
+        }
+
+        override fun getSetupStepCode(): Int {
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(3_000L) {
+                        Setup.currentStep(this@RivoRecorderService).ordinal
+                    } ?: 0
+                }
+            } catch (_: Exception) {
+                0
+            }
+        }
+
+        override fun isOemBackgroundReady(): Boolean {
+            return OemReadinessHelper.isBackgroundReady(applicationContext)
+        }
+
+        override fun getOemReadinessSummary(): String {
+            return OemReadinessHelper.summary(applicationContext)
+        }
+
+        override fun restartDaemon(): Boolean {
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(12_000L) {
+                        DaemonLauncher.stop(this@RivoRecorderService)
+                        val ok = Setup.finish(this@RivoRecorderService).isSuccess
+                        OemReadinessHelper.notifyCompanionStatusChanged(applicationContext)
+                        ok
+                    } ?: false
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "AIDL restartDaemon error", e)
+                false
+            }
+        }
+
+        override fun listRecordingNames(): Array<String> {
+            if (reconcileInFlight.compareAndSet(false, true)) {
+                scope.launch {
+                    try {
+                        runCatching { RecordingCollector.reconcilePending(this@RivoRecorderService) }
+                    } finally {
+                        reconcileInFlight.set(false)
+                    }
+                }
+            }
+            return try {
+                RecorderSettings.listRecordingNames(this@RivoRecorderService).toTypedArray()
+            } catch (e: Exception) {
+                Log.e(TAG, "AIDL listRecordingNames error", e)
+                emptyArray()
+            }
+        }
+
+        override fun openRecordingFd(fileName: String?): ParcelFileDescriptor? {
+            if (fileName.isNullOrBlank()) return null
+            return RecorderSettings.openRecordingPfd(this@RivoRecorderService, fileName)
+        }
+
+        override fun deleteRecordingByName(fileName: String?): Boolean {
+            if (fileName.isNullOrBlank()) return false
+            return RecorderSettings.deleteRecordingByName(this@RivoRecorderService, fileName)
+        }
+
+        override fun cleanupOlderThanDays(maxAgeDays: Int): Int {
+            return RecorderSettings.runRetentionCleanup(
+                this@RivoRecorderService,
+                maxAgeDaysOverride = maxAgeDays
+            )
+        }
+
+        override fun getLiveAudioLevel(): Int {
+            if (!synchronized(sessionLock) { isRecordingActive }) return 0
+            return try {
+                runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(1_500L) {
+                        DaemonClient.getLiveAudioLevel(this@RivoRecorderService)
+                    } ?: 0
+                }
+            } catch (_: Exception) {
+                0
+            }
+        }
+
+        // VoIP recording and local answering machine / custom greeting have been removed.
+        // AIDL methods remain as safe no-ops to preserve binder transaction compatibility.
+        override fun getVoipApps(): Array<String> = emptyArray()
+
+        override fun setVoipApps(packages: Array<String>?) = Unit
+
+        override fun isAnsweringMachineEnabled(): Boolean = false
+
+        override fun syncAnsweringMachineConfig(enabled: Boolean, maxMessageSeconds: Int, route: String?) = Unit
+
+        override fun getGreetingSizeBytes(): Long = 0L
+
+        override fun startGreetingRecording(): Boolean = false
+
+        override fun stopGreetingRecording(): Long = 0L
+
+        override fun saveRecordedGreeting(): Boolean = false
+
+        override fun deleteGreeting(): Boolean = false
+
+        override fun sendAnsweringGoAhead(delayMs: Int, ringElapsedMs: Long): Boolean = false
+
+        override fun sendAnsweringHandover(action: String?): Boolean = false
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val (initialText, ongoingNow) = synchronized(sessionLock) {
+            latestStartId = startId
+            val text = if (isRecordingActive) {
+                activeNotificationText ?: getString(R.string.service_notification_recording)
+            } else {
+                getString(R.string.rec_notif_active)
+            }
+            text to isRecordingActive
+        }
+        promoteToForeground(buildNotification(initialText, ongoing = ongoingNow))
+
+        val action = intent?.action
+        if (action == null) {
+            stopForegroundAndSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val token = intent.getStringExtra("token")
+        if (!CallerVerifier.constantTimeEquals(token, DaemonClient.token(this))) {
+            Log.w(TAG, "Rejected intent with missing or mismatched token: $action")
+            stopForegroundAndSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (action) {
+            ACTION_RECONNECT_DAEMON -> {
+                activeForegroundTasks.incrementAndGet()
+                scope.launch {
+                    try {
+                        DaemonLauncher.stop(this@RivoRecorderService)
+                        val res = Setup.finish(this@RivoRecorderService)
+                        if (res.isSuccess) {
+                            getSystemService(NotificationManager::class.java).cancel(WATCHDOG_NOTIFICATION_ID)
+                            OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
+                        }
+                    } finally {
+                        activeForegroundTasks.decrementAndGet()
+                        stopForegroundAndSelf(startId)
+                    }
+                }
+            }
+
+            ACTION_CALL_STARTED -> {
+                val incoming = intent.getBooleanExtra("incoming", false)
+                val recfile = intent.getStringExtra("recfile")?.takeIf { it.isNotBlank() }
+                Log.i(TAG, "$action: incoming=$incoming, recfile=$recfile")
+                val shouldSkip: Boolean
+                val recordingTitle: String?
+                synchronized(sessionLock) {
+                    activeCallIncoming = incoming
+                    currentRecfile = recfile
+                    if (skipRequestedForActiveCall) {
+                        shouldSkip = true
+                        isRecordingActive = false
+                        recordingStartTime = 0L
+                        currentRecfile = null
+                        activeNotificationText = null
+                        recordingTitle = null
+                    } else if (recfile != null) {
+                        shouldSkip = false
+                        isRecordingActive = true
+                        if (recordingStartTime == 0L) {
+                            recordingStartTime = SystemClock.elapsedRealtime()
+                        }
+                        val label = activeCallContactName ?: activeCallPhoneNumber ?: ""
+                        val title = recordingText(label)
+                        activeNotificationText = title
+                        recordingTitle = title
+                    } else {
+                        shouldSkip = false
+                        recordingTitle = null
+                    }
+                }
+
+                if (shouldSkip) {
+                    Log.i(TAG, "Honoring skipRequestedForActiveCall from Rivo")
+                    activeForegroundTasks.incrementAndGet()
+                    scope.launch {
+                        try {
+                            runCatching { DaemonClient.skipCurrentCall(this@RivoRecorderService) }
+                        } finally {
+                            activeForegroundTasks.decrementAndGet()
+                            stopForegroundAndSelf(startId)
+                        }
+                    }
+                    return START_NOT_STICKY
+                }
+
+                if (recordingTitle != null) {
+                    promoteToForeground(buildNotification(recordingTitle, ongoing = true))
+                } else {
+                    stopForegroundAndSelf(startId)
+                }
+            }
+
+            ACTION_MESSAGE_STARTED -> {
+                val incoming = intent.getBooleanExtra("incoming", true)
+                val recfile = intent.getStringExtra("recfile")?.takeIf { it.isNotBlank() }
+                val prevRecfile = synchronized(sessionLock) {
+                    val prev = currentRecfile
+                    activeCallIncoming = incoming
+                    if (recfile != null) {
+                        currentRecfile = recfile
+                    }
+                    isRecordingActive = true
+                    if (recordingStartTime == 0L) {
+                        recordingStartTime = SystemClock.elapsedRealtime()
+                    }
+                    activeNotificationText = getString(R.string.rec_notif_taking_message)
+                    prev
+                }
+                Log.i(TAG, "$action: incoming=$incoming, recfile=$recfile, currentRecfile=$prevRecfile")
+                promoteToForeground(buildNotification(getString(R.string.rec_notif_taking_message), ongoing = true))
+            }
+
+            ACTION_MESSAGE_TAKEN -> {
+                val recfile = intent.getStringExtra("recfile")?.takeIf { it.isNotBlank() }
+                val (activeNow, prevRecfile) = synchronized(sessionLock) {
+                    val prev = currentRecfile
+                    if (recfile != null) {
+                        currentRecfile = recfile
+                    }
+                    if (isRecordingActive) {
+                        activeNotificationText = getString(R.string.rec_notif_message_recorded)
+                    }
+                    isRecordingActive to prev
+                }
+                Log.i(TAG, "$action: recfile=$recfile, currentRecfile=$prevRecfile")
+                if (activeNow) {
+                    promoteToForeground(buildNotification(getString(R.string.rec_notif_message_recorded), ongoing = true))
+                } else {
+                    stopForegroundAndSelf(startId)
+                }
+            }
+
+            ACTION_CALL_ENDED -> {
+                val isTest = intent.getBooleanExtra("test", false)
+                val intentRecfile = intent.getStringExtra("recfile")?.takeIf { it.isNotBlank() }
+                val snapshot = synchronized(sessionLock) {
+                    val incomingVal = intent.getBooleanExtra("incoming", activeCallIncoming)
+                    val resolvedRecfile = intentRecfile ?: currentRecfile
+                    val snap = CallSessionSnapshot(
+                        incoming = incomingVal,
+                        phoneNumber = activeCallPhoneNumber,
+                        contactName = activeCallContactName,
+                        recfile = resolvedRecfile,
+                        skipped = skipRequestedForActiveCall,
+                    )
+                    isRecordingActive = false
+                    recordingStartTime = 0L
+                    activeCallPhoneNumber = null
+                    activeCallContactName = null
+                    currentRecfile = null
+                    skipRequestedForActiveCall = false
+                    activeNotificationText = null
+                    activeSessionOwnerUid = 0
+                    snap
+                }
+                Log.i(TAG, "ACTION_CALL_ENDED: recfile=${snapshot.recfile}, incoming=${snapshot.incoming}, test=$isTest, skipped=${snapshot.skipped}")
+
+                if (!isTest && !snapshot.skipped && !snapshot.recfile.isNullOrBlank()) {
+                    activeForegroundTasks.incrementAndGet()
+                    promoteToForeground(buildNotification(getString(R.string.rec_notif_finalizing), ongoing = true))
+                    scope.launch {
+                        try {
+                            val outcome = RecordingCollector.collect(
+                                context = this@RivoRecorderService,
+                                recfile = snapshot.recfile,
+                                incoming = snapshot.incoming,
+                                knownPhone = snapshot.phoneNumber,
+                                knownContact = snapshot.contactName,
+                            )
+                            if (outcome != null) {
+                                OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
+                            }
+                        } finally {
+                            activeForegroundTasks.decrementAndGet()
+                            stopForegroundAndSelf(startId)
+                        }
+                    }
+                } else {
+                    stopForegroundAndSelf(startId)
+                }
+            }
+
+            ACTION_CABLE, ACTION_BACKGROUND_KILLED -> {
+                Log.i(TAG, "Daemon event: $action")
+                activeForegroundTasks.incrementAndGet()
+                scope.launch {
+                    try {
+                        RecordingCollector.reconcilePending(this@RivoRecorderService)
+                        if (action == ACTION_CABLE) {
+                            kotlinx.coroutines.delay(1_500)
+                            if (!DaemonLauncher.isRunningConfirmed(this@RivoRecorderService) &&
+                                Setup.hasSecureSettings(this@RivoRecorderService)
+                            ) {
+                                Log.i(TAG, "Daemon stopped after cable event; attempting auto-revive")
+                                Setup.finish(this@RivoRecorderService)
+                                OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
+                            }
+                        } else if (action == ACTION_BACKGROUND_KILLED) {
+                            postWatchdogNotification()
+                            OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
+                        }
+                    } finally {
+                        activeForegroundTasks.decrementAndGet()
+                        stopForegroundAndSelf(startId)
+                    }
+                }
+            }
+
+            else -> {
+                Log.w(TAG, "Unhandled action: $action")
+                stopForegroundAndSelf(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun stopForegroundAndSelf(@Suppress("UNUSED_PARAMETER") startId: Int) {
+        scope.launch(Dispatchers.Main) {
+            val idToStop = synchronized(sessionLock) {
+                if (!isRecordingActive && activeForegroundTasks.get() <= 0) latestStartId else -1
+            }
+            if (idToStop != -1) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(idToStop)
+            }
+        }
+    }
+
+    private fun promoteToForeground(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground error", t)
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun recordingText(label: String): String =
+        if (label.isNotBlank()) getString(R.string.rec_notif_recording_named, label)
+        else getString(R.string.service_notification_recording)
+
+    private fun showRecordingNotification(text: String) {
+        synchronized(sessionLock) { activeNotificationText = text }
+        promoteToForeground(buildNotification(text, ongoing = true))
+    }
+
+    private fun dismissNotification() {
+        synchronized(sessionLock) { activeNotificationText = null }
+        if (activeForegroundTasks.get() <= 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.cancel(NOTIFICATION_ID)
+    }
+
+    private fun buildNotification(text: String, ongoing: Boolean): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !recordingChannelCreated) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    getString(R.string.service_notification_title),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    setSound(null, null)
+                    setShowBadge(false)
+                }
+            )
+            recordingChannelCreated = true
+        }
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.service_notification_title))
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pendingIntent)
+            .setOngoing(ongoing)
+            .setAutoCancel(!ongoing)
+            .build()
+    }
+
+    private fun postWatchdogNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !watchdogChannelCreated) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    WATCHDOG_CHANNEL_ID,
+                    getString(R.string.watchdog_killed_title),
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+            )
+            watchdogChannelCreated = true
+        }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            20,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val reconnectIntent = PendingIntent.getForegroundService(
+            this,
+            21,
+            Intent(this, RivoRecorderService::class.java).apply {
+                action = ACTION_RECONNECT_DAEMON
+                putExtra("token", DaemonClient.token(this@RivoRecorderService))
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(this, WATCHDOG_CHANNEL_ID)
+            .setContentTitle(getString(R.string.watchdog_killed_title))
+            .setContentText(getString(R.string.watchdog_killed_body))
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentIntent(openIntent)
+            .setAutoCancel(true)
+            .addAction(
+                Notification.Action.Builder(
+                    null,
+                    getString(R.string.watchdog_action_reconnect),
+                    reconnectIntent
+                ).build()
+            )
+            .build()
+        manager.notify(WATCHDOG_NOTIFICATION_ID, notif)
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+}

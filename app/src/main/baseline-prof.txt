@@ -1,0 +1,23 @@
+# Baseline Profile for Rivo Recorder (com.grinch.rivorecorder)
+# Handwritten: pre-compiles cold start and the first screens via ProfileInstaller.
+# Classes listed here must exist; scripts/check-baseline-profiles.py verifies that in CI.
+
+HSPLcom/grinch/rivorecorder/RivoRecorderApplication;->**(**)**
+HSPLcom/grinch/rivorecorder/RivoRecorderApplication$*;->**(**)**
+HSPLcom/grinch/rivorecorder/MainActivity;->**(**)**
+HSPLcom/grinch/rivorecorder/MainActivity$*;->**(**)**
+HSPLcom/grinch/rivorecorder/MainActivityKt;->**(**)**
+HSPLcom/grinch/rivorecorder/MainActivityKt$*;->**(**)**
+HSPLcom/grinch/rivorecorder/ui/SetupScreenKt;->**(**)**
+HSPLcom/grinch/rivorecorder/ui/SetupScreenKt$*;->**(**)**
+HSPLcom/grinch/rivorecorder/ui/RivoSettingsScreenKt;->**(**)**
+HSPLcom/grinch/rivorecorder/ui/RivoSettingsScreenKt$*;->**(**)**
+
+HSPLcom/grinch/rivorecorder/ui/components/**;->**(**)**
+HSPLcom/grinch/rivorecorder/ui/theme/**;->**(**)**
+HSPLcom/grinch/rivorecorder/service/**;->**(**)**
+HSPLcom/grinch/rivorecorder/audio/**;->**(**)**
+
+# Shared IvoCore UI
+HSPLcom/grinch/core/ui/theme/**;->**(**)**
+HSPLcom/grinch/core/ui/component/**;->**(**)**

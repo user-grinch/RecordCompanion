@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="music" path="Music" />
+    <external-files-path name="recordings" path="Recordings" />
+    <external-files-path name="external_files" path="." />
+    <files-path name="internal_recordings" path="recordings" />
+    <cache-path name="shared_exports" path="exports" />
+    <external-path name="external_storage" path="." />
+</paths>
