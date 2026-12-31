@@ -19,12 +19,15 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.RemoteCallbackList
 import android.os.SystemClock
 import android.util.Log
 import com.grinch.rivorecorder.MainActivity
 import com.grinch.rivorecorder.R
+import com.grinch.rivorecorder.aidl.IRecorderCallback
 import com.grinch.rivorecorder.aidl.IRivoRecorderService
 import com.grinch.rivorecorder.calls.RecorderSettings
+import com.grinch.rivorecorder.client.RecordCompanionContract
 import com.grinch.rivorecorder.daemon.DaemonClient
 import com.grinch.rivorecorder.daemon.DaemonLauncher
 import com.grinch.rivorecorder.setup.Setup
@@ -62,6 +65,7 @@ class RivoRecorderService : Service() {
     private val activeForegroundTasks = AtomicInteger(0)
     private val reconcileInFlight = AtomicBoolean(false)
     private val sessionLock = Any()
+    private val callbacks = RemoteCallbackList<IRecorderCallback>()
 
     private data class CallSessionSnapshot(
         val incoming: Boolean,
@@ -140,6 +144,7 @@ class RivoRecorderService : Service() {
             synchronized(sessionLock) {
                 if (isRecordingActive && activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
                     Log.w(TAG, "AIDL startRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    notifyError(RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER, "Active recording is owned by another app")
                     return -1
                 }
                 skipRequestedForActiveCall = false
@@ -158,6 +163,7 @@ class RivoRecorderService : Service() {
                                 isRecordingActive = false
                                 activeSessionOwnerUid = 0
                             }
+                            notifyError(RecordCompanionContract.ERROR_DAEMON_OFFLINE, "Shell capture daemon is not running")
                             return@withTimeoutOrNull -2
                         }
 
@@ -179,6 +185,7 @@ class RivoRecorderService : Service() {
                                 recordingText(label)
                             }
                             showRecordingNotification(title)
+                            notifyStateChanged(RecordCompanionContract.STATE_RECORDING, 0L, recfile)
                             0
                         } else {
                             Log.w(TAG, "AIDL startRecording refused by daemon (no active call or mode off)")
@@ -188,6 +195,7 @@ class RivoRecorderService : Service() {
                                     activeSessionOwnerUid = 0
                                 }
                             }
+                            notifyError(RecordCompanionContract.ERROR_START_REFUSED, "No active call or recording mode is off")
                             -1
                         }
                     } ?: -1
@@ -223,6 +231,7 @@ class RivoRecorderService : Service() {
                 snap
             }
             dismissNotification()
+            notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile)
 
             return try {
                 runBlocking(Dispatchers.IO) {
@@ -241,17 +250,20 @@ class RivoRecorderService : Service() {
                             )
                             if (outcome != null) {
                                 stagedFileName = outcome.fileName
+                                notifyRecordingReady(outcome.fileName)
                             }
                         }
                         stagedFileName
                     }
                 }.also {
+                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
                     scope.launch {
                         runCatching { RecorderSettings.runRetentionCleanup(this@RivoRecorderService) }
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "AIDL stopRecording error", e)
+                notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
                 null
             }
         }
@@ -313,6 +325,7 @@ class RivoRecorderService : Service() {
                 activeSessionOwnerUid = 0
             }
             dismissNotification()
+            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
             scope.launch {
                 runCatching { DaemonClient.skipCurrentCall(this@RivoRecorderService) }
             }
@@ -425,6 +438,28 @@ class RivoRecorderService : Service() {
         override fun sendAnsweringGoAhead(delayMs: Int, ringElapsedMs: Long): Boolean = false
 
         override fun sendAnsweringHandover(action: String?): Boolean = false
+
+        override fun registerCallback(callback: IRecorderCallback?) {
+            if (callback == null) return
+            callbacks.register(callback)
+            val (stateCode, durationMs, file) = synchronized(sessionLock) {
+                val active = isRecordingActive
+                val elapsed = if (active && recordingStartTime > 0L) {
+                    SystemClock.elapsedRealtime() - recordingStartTime
+                } else 0L
+                Triple(
+                    if (active) RecordCompanionContract.STATE_RECORDING else RecordCompanionContract.STATE_IDLE,
+                    elapsed,
+                    currentRecfile
+                )
+            }
+            runCatching { callback.onStateChanged(stateCode, durationMs, file) }
+        }
+
+        override fun unregisterCallback(callback: IRecorderCallback?) {
+            if (callback == null) return
+            callbacks.unregister(callback)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -520,6 +555,7 @@ class RivoRecorderService : Service() {
 
                 if (recordingTitle != null) {
                     promoteToForeground(buildNotification(recordingTitle, ongoing = true))
+                    notifyStateChanged(RecordCompanionContract.STATE_RECORDING, 0L, recfile)
                 } else {
                     stopForegroundAndSelf(startId)
                 }
@@ -593,6 +629,7 @@ class RivoRecorderService : Service() {
                 if (!isTest && !snapshot.skipped && !snapshot.recfile.isNullOrBlank()) {
                     activeForegroundTasks.incrementAndGet()
                     promoteToForeground(buildNotification(getString(R.string.rec_notif_finalizing), ongoing = true))
+                    notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile)
                     scope.launch {
                         try {
                             val outcome = RecordingCollector.collect(
@@ -603,14 +640,17 @@ class RivoRecorderService : Service() {
                                 knownContact = snapshot.contactName,
                             )
                             if (outcome != null) {
+                                notifyRecordingReady(outcome.fileName)
                                 OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
                             }
                         } finally {
+                            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
                             activeForegroundTasks.decrementAndGet()
                             stopForegroundAndSelf(startId)
                         }
                     }
                 } else {
+                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
                     stopForegroundAndSelf(startId)
                 }
             }
@@ -632,6 +672,7 @@ class RivoRecorderService : Service() {
                             }
                         } else if (action == ACTION_BACKGROUND_KILLED) {
                             postWatchdogNotification()
+                            notifyError(RecordCompanionContract.ERROR_BACKGROUND_KILLED, "Background capture stopped")
                             OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
                         }
                     } finally {
@@ -779,7 +820,33 @@ class RivoRecorderService : Service() {
         manager.notify(WATCHDOG_NOTIFICATION_ID, notif)
     }
 
+    private fun broadcastCallbacks(action: (IRecorderCallback) -> Unit) {
+        synchronized(callbacks) {
+            val count = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until count) {
+                    runCatching { action(callbacks.getBroadcastItem(i)) }
+                }
+            } finally {
+                callbacks.finishBroadcast()
+            }
+        }
+    }
+
+    private fun notifyStateChanged(stateCode: Int, durationMs: Long, activeFileName: String?) {
+        broadcastCallbacks { it.onStateChanged(stateCode, durationMs, activeFileName) }
+    }
+
+    private fun notifyRecordingReady(fileName: String) {
+        broadcastCallbacks { it.onRecordingReady(fileName) }
+    }
+
+    private fun notifyError(errorCode: Int, message: String?) {
+        broadcastCallbacks { it.onError(errorCode, message) }
+    }
+
     override fun onDestroy() {
+        callbacks.kill()
         scope.cancel()
         super.onDestroy()
     }

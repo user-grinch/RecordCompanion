@@ -1,0 +1,104 @@
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.android'
+    id 'maven-publish'
+    id 'signing'
+}
+
+group = 'io.github.user-grinch'
+version = System.getenv('LIBRARY_VERSION')?.trim() ?: '1.2.0'
+
+android {
+    namespace = 'com.grinch.rivorecorder.client'
+    compileSdk = 36
+
+    defaultConfig {
+        minSdk = 26
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlin {
+        compilerOptions {
+            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        }
+    }
+
+    buildFeatures {
+        aidl = true
+    }
+
+    publishing {
+        singleVariant('release') {
+            withSourcesJar()
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1'
+
+    testImplementation 'junit:junit:4.13.2'
+}
+
+def javadocJar = tasks.register('javadocJar', Jar) {
+    archiveClassifier.set('javadoc')
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            create('release', MavenPublication) {
+                from components.release
+                artifact(javadocJar)
+                groupId = project.group.toString()
+                artifactId = 'record-companion-client'
+                version = project.version.toString()
+
+                pom {
+                    name = 'Record Companion Client'
+                    description = 'Android client library for integrating dialers and phone apps with Record Companion.'
+                    url = 'https://github.com/user-grinch/RecordCompanion'
+                    licenses {
+                        license {
+                            name = 'The Apache License, Version 2.0'
+                            url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                        }
+                    }
+                    developers {
+                        developer {
+                            id = 'user-grinch'
+                            name = 'IvoStudio'
+                            url = 'https://github.com/user-grinch'
+                        }
+                    }
+                    scm {
+                        connection = 'scm:git:git://github.com/user-grinch/RecordCompanion.git'
+                        developerConnection = 'scm:git:ssh://github.com/user-grinch/RecordCompanion.git'
+                        url = 'https://github.com/user-grinch/RecordCompanion'
+                    }
+                }
+            }
+        }
+        repositories {
+            maven {
+                name = 'LocalStaging'
+                url = uri(layout.buildDirectory.dir('staging-repo'))
+            }
+        }
+    }
+
+    def signingKey = System.getenv('SIGNING_KEY')
+    def signingPassword = System.getenv('SIGNING_PASSWORD')
+    if (signingKey && signingPassword) {
+        signing {
+            useInMemoryPgpKeys(signingKey, signingPassword)
+            sign publishing.publications.release
+        }
+    }
+}

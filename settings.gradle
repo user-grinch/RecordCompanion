@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RecordCompanion"
-include ':app'
+include ':app', ':client', ':demo'

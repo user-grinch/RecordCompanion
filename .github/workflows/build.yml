@@ -44,7 +44,7 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 --decode > keystore/release.jks
           fi
 
-      - name: Test & build APKs
+      - name: Test & build APKs and client AAR
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -52,12 +52,14 @@ jobs:
           JEMREC_STRICT_JDK: '1'
         run: |
           chmod +x gradlew shellserver/build.sh
-          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --console=plain
+          ./gradlew :client:testDebugUnitTest :app:testDebugUnitTest :client:assembleRelease :demo:assembleDebug :app:assembleDebug :app:assembleRelease --console=plain
 
       - name: Generate SHA-256 checksums
         run: |
           cd app/build/outputs/apk/release
           sha256sum RecordCompanion.apk > RecordCompanion.apk.sha256
+          cp ../../../../../client/build/outputs/aar/client-release.aar record-companion-client.aar
+          cp ../../../../../demo/build/outputs/apk/debug/demo-debug.apk RecordCompanion-demo.apk
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -66,14 +68,44 @@ jobs:
           path: app/build/outputs/apk/debug/RecordCompanion-debug.apk
           if-no-files-found: error
 
-      - name: Upload release APK
+      - name: Upload demo APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RecordCompanion-demo
+          path: app/build/outputs/apk/release/RecordCompanion-demo.apk
+          if-no-files-found: error
+
+      - name: Upload release APK & client AAR
         uses: actions/upload-artifact@v4
         with:
           name: RecordCompanion-release
           path: |
             app/build/outputs/apk/release/RecordCompanion.apk
             app/build/outputs/apk/release/RecordCompanion.apk.sha256
+            app/build/outputs/apk/release/record-companion-client.aar
           if-no-files-found: error
+
+      - name: Publish client library to Maven Central
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$MAVEN_CENTRAL_USERNAME" ] || [ -z "$MAVEN_CENTRAL_PASSWORD" ] || [ -z "$SIGNING_KEY" ]; then
+            echo "Maven Central secrets not configured; skipping Maven Central upload."
+            exit 0
+          fi
+          LIB_VERSION="${GITHUB_REF_NAME#v}"
+          LIBRARY_VERSION="$LIB_VERSION" ./gradlew :client:publishReleasePublicationToLocalStagingRepository --console=plain
+          cd client/build/staging-repo
+          zip -r ../bundle.zip .
+          AUTH=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w 0)
+          curl --fail -X POST \
+            -H "Authorization: Bearer $AUTH" \
+            -F "bundle=@../bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC"
 
       - name: Publish tagged GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -83,6 +115,8 @@ jobs:
           files: |
             app/build/outputs/apk/release/RecordCompanion.apk
             app/build/outputs/apk/release/RecordCompanion.apk.sha256
+            app/build/outputs/apk/release/record-companion-client.aar
+            app/build/outputs/apk/release/RecordCompanion-demo.apk
 
       - name: Publish latest GitHub Release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -95,3 +129,5 @@ jobs:
           files: |
             app/build/outputs/apk/release/RecordCompanion.apk
             app/build/outputs/apk/release/RecordCompanion.apk.sha256
+            app/build/outputs/apk/release/record-companion-client.aar
+            app/build/outputs/apk/release/RecordCompanion-demo.apk

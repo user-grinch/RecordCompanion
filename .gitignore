@@ -10,6 +10,8 @@ local.properties
 /build/
 /captures/
 app/build/
+client/build/
+demo/build/
 shellserver/build/
 shellserver/tests/build/
 shellserver/jemrec-capture.jar

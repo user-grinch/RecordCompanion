@@ -1,6 +1,7 @@
 package com.grinch.rivorecorder.aidl;
 
 import android.os.ParcelFileDescriptor;
+import com.grinch.rivorecorder.aidl.IRecorderCallback;
 
 interface IRivoRecorderService {
     boolean isAdbConnected();
@@ -42,4 +43,8 @@ interface IRivoRecorderService {
     boolean deleteGreeting();
     boolean sendAnsweringGoAhead(int delayMs, long ringElapsedMs);
     boolean sendAnsweringHandover(String action);
+
+    // Appended in contract v3 (backward compatible — never reorder above)
+    void registerCallback(IRecorderCallback callback);
+    void unregisterCallback(IRecorderCallback callback);
 }

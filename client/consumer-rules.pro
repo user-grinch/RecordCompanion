@@ -1,0 +1,2 @@
+-keep class com.grinch.rivorecorder.aidl.** { *; }
+-keep interface com.grinch.rivorecorder.aidl.** { *; }

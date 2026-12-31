@@ -2,35 +2,54 @@
 
 Android call-recording companion app using on-device Wireless Debugging (ADB). No root, no PC, no Shizuku.
 
-Exposes a user-authorized AIDL service so any compatible dialer or phone app can record calls and pull finished `.ogg` recordings.
+Exposes a user-authorized AIDL service and a Kotlin client library (`:client`) so any dialer or phone app can record calls, receive push state/error updates, and pull finished `.ogg` recordings.
 
 ## Download
 You can download latest version from [here](https://github.com/user-grinch/RecordCompanion/releases/tag/latest)
 
-## How it works
+## Modules
 
-1. Pair once via on-device Wireless Debugging (`libadb-android` + Conscrypt).
-2. The shell capture daemon (`shellserver/`, audio-only fork of `scrcpy` v4.1) records call audio and hands it to the app over an authenticated loopback socket.
-3. Client apps request access through `com.grinch.rivorecorder.action.REQUEST_ACCESS`. Each approved app is pinned by package name and active APK SHA-256 signing certificate and can be revoked in **Settings -> Authorized apps**.
+- `:app` — Record Companion Android app (`com.grinch.rivorecorder`)
+- `:client` — Lightweight Kotlin client library (`io.github.user-grinch:record-companion-client`) wrapping `REQUEST_ACCESS`, `ServiceConnection`, push callbacks (`IRecorderCallback`), `STATUS_CHANGED`, and AIDL methods
+- `:demo` — Minimal Compose tester app showing end-to-end integration with `:client`
+- `shellserver/` — Audio-only shell capture daemon (`jemrec-capture.jar`)
+
+## What controls this provides to dialer apps
+
+Once the user approves your dialer via `REQUEST_ACCESS` (pinned by package name + active APK SHA-256 certificate), your app can:
+
+- **Control recordings:** start manual/rule-based recording (`startRecording`), stop (`stopRecording`), or skip an auto-recorded call (`skipCurrentCall`)
+- **Receive live push updates:** `onStateChanged` (`IDLE`, `RECORDING`, `FINALIZING`), `onRecordingReady(fileName)`, `onError(code, message)`, and `STATUS_CHANGED` broadcasts
+- **Sync dialer settings:** push auto-record mode, exact call tracking, after-call notification flag, and short-call / max-age auto-delete rules (`syncConfig`, `setAutoRecordEnabled`)
+- **Pull & manage recordings:** list staged `.ogg` files (`listRecordingNames`), stream them via read-only `ParcelFileDescriptor` (`openRecordingFd`), delete after import (`deleteRecordingByName`), and run retention cleanup (`cleanupOlderThanDays`)
+- **Monitor & recover daemon:** read live audio level (`getLiveAudioLevel`), check ADB daemon status (`isAdbConnected`), check setup step & OEM background readiness (`getSetupStepCode`, `isOemBackgroundReady`), restart the daemon (`restartDaemon`), or open the setup screen (`OPEN_RECORDER`)
 
 ## Integrating a dialer
 
-See [CONNECTING.md](CONNECTING.md) for the AIDL contract, authorization flow, status broadcasts, and multi-dialer behavior.
+Add the client library from Maven Central (no extra repository needed):
+
+```kotlin
+dependencies {
+    implementation("io.github.user-grinch:record-companion-client:1.2.0")
+}
+```
+
+Or include this repo as a Git submodule / composite build (`includeBuild`). See [CONNECTING.md](CONNECTING.md) for the full client API, push callback events, multi-dialer rules, and raw AIDL reference.
 
 ## Building
 
 Requires Android SDK (`platforms;android-36`, `platforms;android-37.0`, `build-tools;36.0.0`) and JDK 17+ (JDK 21 recommended for reproducible `shellserver` builds).
 
 ```bash
-./gradlew :app:assembleDebug
-./gradlew :app:testDebugUnitTest
+./gradlew :client:testDebugUnitTest :app:testDebugUnitTest
+./gradlew :app:assembleDebug :client:assembleRelease :demo:assembleDebug
 ```
 
 `preBuild` runs `./shellserver/build.sh` and copies `jemrec-capture.jar` into `app/src/main/assets/`.
 
 ## Verifying releases
 
-Each GitHub Release includes `RecordCompanion.apk` and `RecordCompanion.apk.sha256`:
+Each GitHub Release includes `RecordCompanion.apk`, `RecordCompanion.apk.sha256`, and `record-companion-client.aar`:
 
 ```bash
 sha256sum -c RecordCompanion.apk.sha256
@@ -50,7 +69,7 @@ PRs and issues are welcome, especially for:
 - Security or IPC improvements
 - Translations (`app/src/main/res/values-*/strings.xml`)
 
-If you want to add AIDL methods, open an issue first and only append to the end of `IRivoRecorderService.aidl` so existing dialers don't break. Run `./gradlew :app:assembleDebug :app:testDebugUnitTest` before opening a PR.
+If you want to add AIDL methods, open an issue first and only append to the end of `IRivoRecorderService.aidl` so existing dialers don't break. Run `./gradlew :client:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug` before opening a PR.
 
 ## License & Credits
 

@@ -117,6 +117,7 @@ androidComponents {
 }
 
 dependencies {
+    implementation project(':client')
     implementation 'androidx.core:core-ktx:1.15.0'
     implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.7'
