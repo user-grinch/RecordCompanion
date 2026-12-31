@@ -4,6 +4,9 @@ Android call-recording companion app using on-device Wireless Debugging (ADB). N
 
 Exposes a user-authorized AIDL service so any compatible dialer or phone app can record calls and pull finished `.ogg` recordings.
 
+## Download
+You can download latest version from [here](https://github.com/user-grinch/RecordCompanion/releases/tag/latest)
+
 ## How it works
 
 1. Pair once via on-device Wireless Debugging (`libadb-android` + Conscrypt).
