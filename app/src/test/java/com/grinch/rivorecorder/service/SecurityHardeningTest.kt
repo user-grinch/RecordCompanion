@@ -8,9 +8,11 @@
 
 package com.grinch.rivorecorder.service
 
+import com.grinch.rivorecorder.calls.ClientRecorderConfig
 import com.grinch.rivorecorder.calls.RecorderSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -69,5 +71,42 @@ class SecurityHardeningTest {
         assertFalse(RecorderSettings.isSafeRecordingFileName("subdir\\call.ogg"))
         assertFalse(RecorderSettings.isSafeRecordingFileName("call.ogg\u0000.txt"))
         assertFalse(RecorderSettings.isSafeRecordingFileName("rivo_recorder_prefs.xml"))
+    }
+
+    @Test
+    fun perClientConfigIsolation_doesNotOverwriteOtherClientConfig() {
+        val rivoCfg = ClientRecorderConfig(
+            autoRecordEnabled = false,
+            exactCallTracking = true,
+            afterCallNotification = true,
+            autoDeleteShortSec = 10,
+            autoDeleteDays = 30,
+        )
+        val otherCfg = ClientRecorderConfig(
+            autoRecordEnabled = true,
+            exactCallTracking = false,
+            afterCallNotification = false,
+            autoDeleteShortSec = 0,
+            autoDeleteDays = 7,
+        )
+
+        val serialized1 = RecorderSettings.upsertClientConfigMap(null, "com.grinch.rivo4", rivoCfg)
+        val serialized2 = RecorderSettings.upsertClientConfigMap(serialized1, "com.other.dialer", otherCfg)
+
+        assertEquals(rivoCfg, RecorderSettings.parseClientConfigMap(serialized2, "com.grinch.rivo4"))
+        assertEquals(otherCfg, RecorderSettings.parseClientConfigMap(serialized2, "com.other.dialer"))
+        assertNull(RecorderSettings.parseClientConfigMap(serialized2, "com.unknown.app"))
+    }
+
+    @Test
+    fun stagedRecordingAccess_enforcesOwnerIsolation() {
+        // Owned recordings are only accessible to the owning client
+        assertTrue(RecorderSettings.isRecordingAccessibleToClient("com.grinch.rivo4", "com.grinch.rivo4"))
+        assertFalse(RecorderSettings.isRecordingAccessibleToClient("com.grinch.rivo4", "com.other.dialer"))
+        assertFalse(RecorderSettings.isRecordingAccessibleToClient("com.grinch.rivo4", null))
+
+        // Unowned (daemon auto-recorded) recordings remain accessible to authorized clients
+        assertTrue(RecorderSettings.isRecordingAccessibleToClient(null, "com.grinch.rivo4"))
+        assertTrue(RecorderSettings.isRecordingAccessibleToClient("", "com.other.dialer"))
     }
 }

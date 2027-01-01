@@ -47,4 +47,9 @@ interface IRivoRecorderService {
     // Appended in contract v3 (backward compatible — never reorder above)
     void registerCallback(IRecorderCallback callback);
     void unregisterCallback(IRecorderCallback callback);
+
+    // Appended in contract v4 (backward compatible — never reorder above)
+    boolean pauseRecording();
+    boolean resumeRecording();
+    boolean isPaused();
 }

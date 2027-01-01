@@ -211,6 +211,12 @@ class RecordCompanionClient(context: Context) : Closeable {
 
     suspend fun stopRecording(): String? = withService(null) { it.stopRecording() }
 
+    suspend fun pauseRecording(): Boolean = withService(false) { it.pauseRecording() }
+
+    suspend fun resumeRecording(): Boolean = withService(false) { it.resumeRecording() }
+
+    suspend fun isPaused(): Boolean = withService(false) { it.isPaused }
+
     suspend fun skipCurrentCall(): Boolean = withService(false) {
         it.skipCurrentCall()
         true

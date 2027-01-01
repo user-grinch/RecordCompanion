@@ -97,12 +97,13 @@ final class RecordingSession {
     final @Nullable String app;
     private final File file;
     private final FileOutputStream out;
+    private final LevelTap tap;
     private final AsyncProcessor recorder;
     /** What Copy a report says about this call (CallReport). */
     final CallReport report;
 
     private RecordingSession(String name, boolean incoming, long startedAt, long startedElapsed, @Nullable String app,
-                             File file, FileOutputStream out, AsyncProcessor recorder, CallReport report) {
+                             File file, FileOutputStream out, LevelTap tap, AsyncProcessor recorder, CallReport report) {
         this.name = name;
         this.incoming = incoming;
         this.app = app;
@@ -110,6 +111,7 @@ final class RecordingSession {
         this.startedElapsed = startedElapsed;
         this.file = file;
         this.out = out;
+        this.tap = tap;
         this.recorder = recorder;
         this.report = report;
     }
@@ -142,7 +144,7 @@ final class RecordingSession {
         if (app != null) {
             report.route(CallReport.Route.MESSENGER, -1);
         }
-        AudioCapture capture = new LevelTap(inner, (pcm, frames, atMs) -> {
+        LevelTap capture = new LevelTap(inner, (pcm, frames, atMs) -> {
             int maxAbs = 0;
             int totalSamples = Math.min(pcm.length, frames * AudioConfig.CHANNELS);
             for (int i = 0; i < totalSamples; i++) {
@@ -172,7 +174,7 @@ final class RecordingSession {
             Reports.lastReport = report;
             // The first look at what plays: by then a call's players are up.
             Reports.lookSoon(report);
-            return new RecordingSession(name, incoming, startedAt, startedElapsed, app, file, out, recorder, report);
+            return new RecordingSession(name, incoming, startedAt, startedElapsed, app, file, out, capture, recorder, report);
         } catch (Exception | Error e) {
             Shell.closeQuietly(out);
             file.delete();
@@ -180,7 +182,23 @@ final class RecordingSession {
         }
     }
 
+    void pause() {
+        tap.setPaused(true);
+        livePeakLevel = 0;
+        Ln.i("recording: paused -> " + name);
+    }
+
+    void resume() {
+        tap.setPaused(false);
+        Ln.i("recording: resumed -> " + name);
+    }
+
+    boolean isPaused() {
+        return tap.isPaused();
+    }
+
     void stop() {
+        tap.setPaused(false);
         livePeakLevel = 0;
         try {
             recorder.stop();

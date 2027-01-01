@@ -57,6 +57,8 @@ object DaemonClient {
     private const val COMMAND_LIST = 'L'.code.toByte()
     private const val COMMAND_START = 'S'.code.toByte()
     private const val COMMAND_STOP = 'Z'.code.toByte()
+    private const val COMMAND_PAUSE = 'U'.code.toByte()
+    private const val COMMAND_RESUME = 'I'.code.toByte()
     private const val COMMAND_SET_VOIP = 'V'.code.toByte()
     private const val COMMAND_SET_TRACKING = 'T'.code.toByte()
     private const val COMMAND_SKIP = 'K'.code.toByte()
@@ -240,6 +242,22 @@ object DaemonClient {
                 socket.getInputStream().bufferedReader().readLine()?.trim()?.ifBlank { null }
             }
         }.getOrNull()
+    }
+
+    suspend fun pauseRecording(context: Context): Boolean = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            open(context, COMMAND_PAUSE, readMs = 3_000).use { socket ->
+                socket.getInputStream().bufferedReader().readLine()?.trim() == "PAUSED"
+            }
+        }.getOrDefault(false)
+    }
+
+    suspend fun resumeRecording(context: Context): Boolean = withContext(Dispatchers.IO) {
+        runCatchingCancellable {
+            open(context, COMMAND_RESUME, readMs = 3_000).use { socket ->
+                socket.getInputStream().bufferedReader().readLine()?.trim() == "RESUMED"
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun fetch(context: Context, name: String, timeoutMs: Int = 3_000): Socket =

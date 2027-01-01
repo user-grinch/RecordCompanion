@@ -39,6 +39,14 @@ data class RecordingItem(
         get() = name.substringBeforeLast('.', name)
 }
 
+data class ClientRecorderConfig(
+    val autoRecordEnabled: Boolean,
+    val exactCallTracking: Boolean,
+    val afterCallNotification: Boolean,
+    val autoDeleteShortSec: Int,
+    val autoDeleteDays: Int,
+)
+
 enum class OffBehavior(@param:StringRes val titleRes: Int, @param:StringRes val subtitleRes: Int) {
     KEEP_DEBUGGING(
         titleRes = R.string.off_keep_debugging_title,
@@ -74,6 +82,10 @@ object RecorderSettings {
     private const val KEY_EXPORT_GAIN_DB = "export_gain_db"
     private const val KEY_EXPORT_TRIM_SILENCE = "export_trim_silence"
     private const val KEY_EXPORT_MONO_MIX = "export_mono_mix"
+    private const val KEY_CLIENT_CONFIGS_JSON = "client_recorder_configs_json"
+    private const val KEY_STAGED_FILE_OWNERS_JSON = "staged_file_owners_json"
+
+    private val isolationLock = Any()
 
     data class VoipAppOption(val packageName: String, val displayName: String)
 
@@ -323,12 +335,123 @@ object RecorderSettings {
         }.getOrNull()
     }
 
+    fun getClientConfig(context: Context, clientKey: String): ClientRecorderConfig? {
+        if (clientKey.isBlank()) return null
+        synchronized(isolationLock) {
+            val raw = prefs(context).getString(KEY_CLIENT_CONFIGS_JSON, null) ?: return null
+            return parseClientConfigMap(raw, clientKey)
+        }
+    }
+
+    fun setClientConfig(context: Context, clientKey: String, config: ClientRecorderConfig) {
+        if (clientKey.isBlank()) return
+        synchronized(isolationLock) {
+            val raw = prefs(context).getString(KEY_CLIENT_CONFIGS_JSON, null)
+            val updated = upsertClientConfigMap(raw, clientKey, config)
+            prefs(context).edit { putString(KEY_CLIENT_CONFIGS_JSON, updated) }
+        }
+    }
+
+    internal fun parseClientConfigMap(raw: String, clientKey: String): ClientRecorderConfig? {
+        val safeKey = sanitizeMapKey(clientKey)
+        for (line in raw.lineSequence()) {
+            val sep = line.indexOf('=')
+            if (sep <= 0) continue
+            if (line.substring(0, sep) != safeKey) continue
+            val parts = line.substring(sep + 1).split(',')
+            if (parts.size < 5) return null
+            return ClientRecorderConfig(
+                autoRecordEnabled = parts[0] == "1",
+                exactCallTracking = parts[1] == "1",
+                afterCallNotification = parts[2] == "1",
+                autoDeleteShortSec = parts[3].toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                autoDeleteDays = parts[4].toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            )
+        }
+        return null
+    }
+
+    internal fun upsertClientConfigMap(
+        existing: String?,
+        clientKey: String,
+        config: ClientRecorderConfig,
+    ): String {
+        val safeKey = sanitizeMapKey(clientKey)
+        val entries = LinkedHashMap<String, String>()
+        existing?.lineSequence()?.forEach { line ->
+            val sep = line.indexOf('=')
+            if (sep > 0) {
+                entries[line.substring(0, sep)] = line.substring(sep + 1)
+            }
+        }
+        entries[safeKey] = listOf(
+            if (config.autoRecordEnabled) "1" else "0",
+            if (config.exactCallTracking) "1" else "0",
+            if (config.afterCallNotification) "1" else "0",
+            config.autoDeleteShortSec.coerceAtLeast(0).toString(),
+            config.autoDeleteDays.coerceAtLeast(0).toString(),
+        ).joinToString(",")
+        return entries.entries.joinToString("\n") { (k, v) -> "$k=$v" }
+    }
+
+    fun setStagedRecordingOwner(context: Context, fileName: String, ownerKey: String?) {
+        if (fileName.isBlank()) return
+        synchronized(isolationLock) {
+            val raw = prefs(context).getString(KEY_STAGED_FILE_OWNERS_JSON, null)
+            val entries = LinkedHashMap<String, String>()
+            raw?.lineSequence()?.forEach { line ->
+                val sep = line.indexOf('=')
+                if (sep > 0) {
+                    entries[line.substring(0, sep)] = line.substring(sep + 1)
+                }
+            }
+            val safeName = sanitizeMapKey(fileName)
+            if (ownerKey.isNullOrBlank()) {
+                entries.remove(safeName)
+            } else {
+                entries[safeName] = sanitizeMapKey(ownerKey)
+            }
+            val serialized = entries.entries.joinToString("\n") { (k, v) -> "$k=$v" }
+            prefs(context).edit { putString(KEY_STAGED_FILE_OWNERS_JSON, serialized) }
+        }
+    }
+
+    fun getStagedRecordingOwner(context: Context, fileName: String): String? {
+        if (fileName.isBlank()) return null
+        synchronized(isolationLock) {
+            val raw = prefs(context).getString(KEY_STAGED_FILE_OWNERS_JSON, null) ?: return null
+            val safeName = sanitizeMapKey(fileName)
+            for (line in raw.lineSequence()) {
+                val sep = line.indexOf('=')
+                if (sep > 0 && line.substring(0, sep) == safeName) {
+                    return line.substring(sep + 1).takeIf { it.isNotBlank() }
+                }
+            }
+            return null
+        }
+    }
+
+    private fun sanitizeMapKey(raw: String): String =
+        raw.replace('\n', ' ').replace('\r', ' ').replace('=', '_').trim()
+
+    fun removeStagedRecordingOwner(context: Context, fileName: String) {
+        setStagedRecordingOwner(context, fileName, null)
+    }
+
+    internal fun isRecordingAccessibleToClient(ownerKey: String?, callerKey: String?): Boolean =
+        ownerKey.isNullOrBlank() || (!callerKey.isNullOrBlank() && ownerKey == callerKey)
+
     // The transfer protocol owns staging only. Acknowledging an import must
     // never delete the just-published MediaStore file with the same name.
     fun listRecordingNames(context: Context): List<String> =
         getStagingDirectory(context).listFiles().orEmpty()
             .filter { it.isFile && it.extension.lowercase(Locale.US) in AUDIO_EXTENSIONS && it.length() > 0 }
             .map { it.name }
+
+    fun listRecordingNamesForClient(context: Context, callerKey: String?): List<String> =
+        listRecordingNames(context).filter { name ->
+            isRecordingAccessibleToClient(getStagedRecordingOwner(context, name), callerKey)
+        }
 
     internal fun isSafeRecordingFileName(name: String): Boolean {
         if (name.isBlank() || name == "." || name == "..") return false
@@ -352,8 +475,69 @@ object RecorderSettings {
             runCatching { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull()
         }
 
-    fun deleteRecordingByName(context: Context, fileName: String): Boolean =
-        stagedRecording(context, fileName)?.delete() == true
+    fun openRecordingPfdForClient(
+        context: Context,
+        fileName: String,
+        callerKey: String?,
+    ): ParcelFileDescriptor? {
+        if (!isRecordingAccessibleToClient(getStagedRecordingOwner(context, fileName), callerKey)) {
+            return null
+        }
+        return openRecordingPfd(context, fileName)
+    }
+
+    fun deleteRecordingByName(context: Context, fileName: String): Boolean {
+        val deleted = stagedRecording(context, fileName)?.delete() == true
+        if (deleted) {
+            removeStagedRecordingOwner(context, fileName)
+        }
+        return deleted
+    }
+
+    fun deleteRecordingByNameForClient(
+        context: Context,
+        fileName: String,
+        callerKey: String?,
+    ): Boolean {
+        if (!isRecordingAccessibleToClient(getStagedRecordingOwner(context, fileName), callerKey)) {
+            return false
+        }
+        return deleteRecordingByName(context, fileName)
+    }
+
+    fun runRetentionCleanupForClient(
+        context: Context,
+        callerKey: String?,
+        maxAgeDaysOverride: Int? = null,
+    ): Int {
+        val maxAgeDays = maxAgeDaysOverride
+            ?: callerKey?.let { getClientConfig(context, it)?.autoDeleteDays }
+            ?: getAutoDeleteDays(context)
+        if (maxAgeDays <= 0) return 0
+        val now = System.currentTimeMillis()
+        if (now < MIN_VALID_TIMESTAMP_MS) return 0
+        val cutoffMs = now - (maxAgeDays * 24L * 60L * 60L * 1000L)
+        val protectedNames = getProtectedRecordings(context)
+        var removedCount = 0
+        val stagingDir = getStagingDirectory(context)
+        stagingDir.listFiles()?.forEach { file ->
+            if (!file.isFile || file.extension.lowercase(Locale.US) !in AUDIO_EXTENSIONS || file.name in protectedNames) {
+                return@forEach
+            }
+            if (!isRecordingAccessibleToClient(getStagedRecordingOwner(context, file.name), callerKey)) {
+                return@forEach
+            }
+            val parsedTs = extractTimestampFromFileName(file.name) ?: return@forEach
+            val effectiveTime = maxOf(file.lastModified(), parsedTs)
+            if (effectiveTime in MIN_VALID_TIMESTAMP_MS until cutoffMs) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    removeStagedRecordingOwner(context, file.name)
+                    removedCount++
+                }
+            }
+        }
+        return removedCount
+    }
 
     fun loadAllRecordings(context: Context): List<RecordingItem> {
         val items = mutableListOf<RecordingItem>()

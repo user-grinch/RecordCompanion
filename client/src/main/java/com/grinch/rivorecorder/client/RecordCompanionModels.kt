@@ -18,7 +18,8 @@ enum class ConnectionState {
 enum class RecordingState(val code: Int) {
     IDLE(RecordCompanionContract.STATE_IDLE),
     RECORDING(RecordCompanionContract.STATE_RECORDING),
-    FINALIZING(RecordCompanionContract.STATE_FINALIZING);
+    FINALIZING(RecordCompanionContract.STATE_FINALIZING),
+    PAUSED(RecordCompanionContract.STATE_PAUSED);
 
     companion object {
         fun fromCode(code: Int): RecordingState =

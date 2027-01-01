@@ -42,12 +42,15 @@ internal object CallerVerifier {
         }
     }
 
-    fun isAuthorizedCaller(context: Context, callingUid: Int = Binder.getCallingUid()): Boolean {
-        if (callingUid == Process.myUid()) return true
+    fun isAuthorizedCaller(context: Context, callingUid: Int = Binder.getCallingUid()): Boolean =
+        resolveAuthorizedPackage(context, callingUid) != null
 
+    fun resolveAuthorizedPackage(context: Context, callingUid: Int = Binder.getCallingUid()): String? {
         val appCtx = context.applicationContext ?: context
-        val pm = appCtx.packageManager ?: return false
-        val packages = pm.getPackagesForUid(callingUid) ?: return false
+        if (callingUid == Process.myUid()) return appCtx.packageName
+
+        val pm = appCtx.packageManager ?: return null
+        val packages = pm.getPackagesForUid(callingUid) ?: return null
 
         for (pkgName in packages) {
             val pkgInfo = runCatching {
@@ -58,17 +61,17 @@ internal object CallerVerifier {
             val cacheKey = "$callingUid:$pkgName"
             val cached = decisionCache[cacheKey]
             if (cached != null && cached.lastUpdateTime == pkgInfo.lastUpdateTime) {
-                if (cached.authorized) return true
+                if (cached.authorized) return pkgName
                 continue
             }
 
             val callerDigests = extractActiveCertSha256Digests(pkgInfo)
             val authorized = AuthorizedAppsStore.isAuthorized(appCtx, pkgName, callerDigests)
             decisionCache[cacheKey] = CachedDecision(pkgInfo.lastUpdateTime, authorized)
-            if (authorized) return true
+            if (authorized) return pkgName
         }
 
-        return false
+        return null
     }
 
     internal fun extractActiveCertSha256Digests(pkgInfo: PackageInfo): List<String> {

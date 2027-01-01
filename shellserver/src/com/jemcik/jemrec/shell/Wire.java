@@ -56,6 +56,10 @@ final class Wire {
     static final int COMMAND_START = 'S';
     /** Stop an active recording mid-call and keep the completed file for collection. */
     static final int COMMAND_STOP = 'Z';
+    /** Pause an active recording mid-call without closing the file. */
+    static final int COMMAND_PAUSE = 'U';
+    /** Resume a previously paused recording mid-call. */
+    static final int COMMAND_RESUME = 'I';
 
     /**
      * Report on the call watch, for the app's self-test.
@@ -178,6 +182,14 @@ final class Wire {
 
     static String level(int peak) {
         return "LEVEL " + Math.max(0, Math.min(1000, peak));
+    }
+
+    static String paused(boolean ok) {
+        return ok ? "PAUSED" : "NO";
+    }
+
+    static String resumed(boolean ok) {
+        return ok ? "RESUMED" : "NO";
     }
 
     /** The answer to a ping, bare or proved: the protocol and this jar's

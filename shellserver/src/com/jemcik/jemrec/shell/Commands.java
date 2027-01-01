@@ -195,6 +195,16 @@ final class Commands {
             client.getOutputStream().flush();
             return;
         }
+        if (command == Wire.COMMAND_PAUSE) {
+            boolean ok = Calls.pauseCurrentRecording();
+            Wire.reply(client.getOutputStream(), Wire.paused(ok));
+            return;
+        }
+        if (command == Wire.COMMAND_RESUME) {
+            boolean ok = Calls.resumeCurrentRecording();
+            Wire.reply(client.getOutputStream(), Wire.resumed(ok));
+            return;
+        }
         if (command == Wire.COMMAND_ALLOW_LISTENER) {
             Wire.reply(client.getOutputStream(), Wire.listener(Listener.allow()));
             return;

@@ -106,6 +106,30 @@ final class Calls {
         }
     }
 
+    /** Pause the active recording mid-call. Returns true if a recording was active. */
+    static boolean pauseCurrentRecording() {
+        synchronized (LOCK) {
+            RecordingSession rec = activeRecording;
+            if (rec == null) {
+                return false;
+            }
+            rec.pause();
+            return true;
+        }
+    }
+
+    /** Resume a paused recording mid-call. Returns true if a recording was active. */
+    static boolean resumeCurrentRecording() {
+        synchronized (LOCK) {
+            RecordingSession rec = activeRecording;
+            if (rec == null) {
+                return false;
+            }
+            rec.resume();
+            return true;
+        }
+    }
+
     /** Off-hook handling, by mode: automatic records at once; on-demand asks
      *  first and records nothing until the yes comes back as Wire.COMMAND_START. */
     static void onCallStart(boolean incoming) {

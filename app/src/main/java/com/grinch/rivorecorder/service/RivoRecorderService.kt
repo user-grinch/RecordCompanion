@@ -19,13 +19,16 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.RemoteCallbackList
 import android.os.SystemClock
+import android.telecom.TelecomManager
 import android.util.Log
 import com.grinch.rivorecorder.MainActivity
 import com.grinch.rivorecorder.R
 import com.grinch.rivorecorder.aidl.IRecorderCallback
 import com.grinch.rivorecorder.aidl.IRivoRecorderService
+import com.grinch.rivorecorder.calls.ClientRecorderConfig
 import com.grinch.rivorecorder.calls.RecorderSettings
 import com.grinch.rivorecorder.client.RecordCompanionContract
 import com.grinch.rivorecorder.daemon.DaemonClient
@@ -73,13 +76,22 @@ class RivoRecorderService : Service() {
         val contactName: String?,
         val recfile: String?,
         val skipped: Boolean,
+        val ownerUid: Int,
+        val ownerKey: String?,
+        val minShortSecOverride: Int?,
     )
 
     @Volatile
     private var isRecordingActive = false
 
     @Volatile
+    private var isRecordingPaused = false
+
+    @Volatile
     private var recordingStartTime = 0L
+
+    @Volatile
+    private var accumulatedDurationMs = 0L
 
     @Volatile
     private var activeCallIncoming = false
@@ -98,6 +110,12 @@ class RivoRecorderService : Service() {
 
     @Volatile
     private var activeSessionOwnerUid = 0
+
+    @Volatile
+    private var activeSessionOwnerKey: String? = null
+
+    @Volatile
+    private var activeSessionShortSecOverride: Int? = null
 
     @Volatile
     private var latestStartId = 0
@@ -136,22 +154,44 @@ class RivoRecorderService : Service() {
             }
         }
 
-        override fun isRecording(): Boolean = synchronized(sessionLock) { isRecordingActive }
+        override fun isRecording(): Boolean {
+            val callerUid = Binder.getCallingUid()
+            return synchronized(sessionLock) {
+                isRecordingActive && canInspectActiveSessionLocked(callerUid)
+            }
+        }
 
         override fun startRecording(phoneNumber: String?, contactName: String?, isIncoming: Boolean): Int {
             val callerUid = Binder.getCallingUid()
-            Log.i(TAG, "AIDL startRecording: uid=$callerUid, incoming=$isIncoming, hasNumber=${!phoneNumber.isNullOrBlank()}")
-            synchronized(sessionLock) {
+            val callerKey = resolveCallerKey(callerUid)
+            Log.i(TAG, "AIDL startRecording: uid=$callerUid, pkg=$callerKey, incoming=$isIncoming, hasNumber=${!phoneNumber.isNullOrBlank()}")
+            val resumeExisting = synchronized(sessionLock) {
                 if (isRecordingActive && activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
                     Log.w(TAG, "AIDL startRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
-                    notifyError(RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER, "Active recording is owned by another app")
+                    notifyError(
+                        RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER,
+                        "Active recording is owned by another app",
+                        targetUid = callerUid,
+                    )
                     return -1
                 }
-                skipRequestedForActiveCall = false
-                activeSessionOwnerUid = callerUid
-                activeCallIncoming = isIncoming
-                activeCallPhoneNumber = phoneNumber?.ifBlank { null }
-                activeCallContactName = contactName?.ifBlank { null }
+                if (isRecordingActive && isRecordingPaused && (activeSessionOwnerUid == 0 || activeSessionOwnerUid == callerUid)) {
+                    true
+                } else {
+                    val clientCfg = RecorderSettings.getClientConfig(this@RivoRecorderService, callerKey)
+                    skipRequestedForActiveCall = false
+                    activeSessionOwnerUid = callerUid
+                    activeSessionOwnerKey = callerKey
+                    activeSessionShortSecOverride = clientCfg?.autoDeleteShortSec
+                    activeCallIncoming = isIncoming
+                    activeCallPhoneNumber = phoneNumber?.ifBlank { null }
+                    activeCallContactName = contactName?.ifBlank { null }
+                    false
+                }
+            }
+
+            if (resumeExisting) {
+                return if (resumeRecordingInternal(callerUid)) 0 else -1
             }
 
             return try {
@@ -161,16 +201,26 @@ class RivoRecorderService : Service() {
                             Log.w(TAG, "AIDL startRecording failed: daemon not running")
                             synchronized(sessionLock) {
                                 isRecordingActive = false
+                                isRecordingPaused = false
+                                accumulatedDurationMs = 0L
                                 activeSessionOwnerUid = 0
+                                activeSessionOwnerKey = null
+                                activeSessionShortSecOverride = null
                             }
-                            notifyError(RecordCompanionContract.ERROR_DAEMON_OFFLINE, "Shell capture daemon is not running")
+                            notifyError(
+                                RecordCompanionContract.ERROR_DAEMON_OFFLINE,
+                                "Shell capture daemon is not running",
+                                targetUid = callerUid,
+                            )
                             return@withTimeoutOrNull -2
                         }
 
+                        val clientCfg = RecorderSettings.getClientConfig(this@RivoRecorderService, callerKey)
                         DaemonClient.syncMode(this@RivoRecorderService)
                         DaemonClient.syncTracking(
                             this@RivoRecorderService,
-                            RecorderSettings.isExactCallTracking(this@RivoRecorderService)
+                            clientCfg?.exactCallTracking
+                                ?: RecorderSettings.isExactCallTracking(this@RivoRecorderService)
                         )
 
                         val recfile = DaemonClient.startOnDemand(this@RivoRecorderService)
@@ -179,23 +229,32 @@ class RivoRecorderService : Service() {
                                 currentRecfile = recfile
                                 if (!isRecordingActive) {
                                     recordingStartTime = SystemClock.elapsedRealtime()
+                                    accumulatedDurationMs = 0L
                                 }
                                 isRecordingActive = true
+                                isRecordingPaused = false
                                 val label = activeCallContactName ?: activeCallPhoneNumber ?: ""
                                 recordingText(label)
                             }
                             showRecordingNotification(title)
-                            notifyStateChanged(RecordCompanionContract.STATE_RECORDING, 0L, recfile)
+                            notifyStateChanged(RecordCompanionContract.STATE_RECORDING, 0L, recfile, targetUid = callerUid)
                             0
                         } else {
                             Log.w(TAG, "AIDL startRecording refused by daemon (no active call or mode off)")
                             synchronized(sessionLock) {
                                 if (!isRecordingActive) {
                                     recordingStartTime = 0L
+                                    accumulatedDurationMs = 0L
                                     activeSessionOwnerUid = 0
+                                    activeSessionOwnerKey = null
+                                    activeSessionShortSecOverride = null
                                 }
                             }
-                            notifyError(RecordCompanionContract.ERROR_START_REFUSED, "No active call or recording mode is off")
+                            notifyError(
+                                RecordCompanionContract.ERROR_START_REFUSED,
+                                "No active call or recording mode is off",
+                                targetUid = callerUid,
+                            )
                             -1
                         }
                     } ?: -1
@@ -212,6 +271,11 @@ class RivoRecorderService : Service() {
             val snapshot = synchronized(sessionLock) {
                 if (isRecordingActive && activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
                     Log.w(TAG, "AIDL stopRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    notifyError(
+                        RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER,
+                        "Active recording is owned by another app",
+                        targetUid = callerUid,
+                    )
                     return null
                 }
                 val snap = CallSessionSnapshot(
@@ -220,18 +284,25 @@ class RivoRecorderService : Service() {
                     contactName = activeCallContactName,
                     recfile = currentRecfile,
                     skipped = skipRequestedForActiveCall,
+                    ownerUid = activeSessionOwnerUid,
+                    ownerKey = activeSessionOwnerKey,
+                    minShortSecOverride = activeSessionShortSecOverride,
                 )
                 isRecordingActive = false
+                isRecordingPaused = false
                 recordingStartTime = 0L
+                accumulatedDurationMs = 0L
                 currentRecfile = null
                 activeCallPhoneNumber = null
                 activeCallContactName = null
                 skipRequestedForActiveCall = false
                 activeSessionOwnerUid = 0
+                activeSessionOwnerKey = null
+                activeSessionShortSecOverride = null
                 snap
             }
             dismissNotification()
-            notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile)
+            notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile, targetUid = snapshot.ownerUid)
 
             return try {
                 runBlocking(Dispatchers.IO) {
@@ -247,45 +318,69 @@ class RivoRecorderService : Service() {
                                 knownPhone = snapshot.phoneNumber,
                                 knownContact = snapshot.contactName,
                                 runRetentionCleanup = false,
+                                minShortSecOverride = snapshot.minShortSecOverride,
+                                ownerKey = snapshot.ownerKey,
                             )
                             if (outcome != null) {
                                 stagedFileName = outcome.fileName
-                                notifyRecordingReady(outcome.fileName)
+                                notifyRecordingReady(outcome.fileName, targetUid = snapshot.ownerUid)
                             }
                         }
                         stagedFileName
                     }
                 }.also {
-                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
+                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null, targetUid = snapshot.ownerUid)
                     scope.launch {
-                        runCatching { RecorderSettings.runRetentionCleanup(this@RivoRecorderService) }
+                        runCatching {
+                            if (snapshot.ownerKey != null) {
+                                RecorderSettings.runRetentionCleanupForClient(this@RivoRecorderService, snapshot.ownerKey)
+                            } else {
+                                RecorderSettings.runRetentionCleanup(this@RivoRecorderService)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "AIDL stopRecording error", e)
-                notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
+                notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null, targetUid = snapshot.ownerUid)
                 null
             }
         }
 
         override fun getRecordingDurationMs(): Long {
+            val callerUid = Binder.getCallingUid()
             return synchronized(sessionLock) {
-                if (isRecordingActive && recordingStartTime > 0L) {
-                    SystemClock.elapsedRealtime() - recordingStartTime
-                } else 0L
+                if (canInspectActiveSessionLocked(callerUid)) currentDurationMsLocked() else 0L
             }
         }
 
         override fun getActiveBackend(): String = "SHELL_ADB"
 
-        override fun isAutoRecordEnabled(): Boolean =
-            RecorderSettings.isAutoRecordEnabled(this@RivoRecorderService)
+        override fun isAutoRecordEnabled(): Boolean {
+            val callerUid = Binder.getCallingUid()
+            val callerKey = resolveCallerKey(callerUid)
+            return RecorderSettings.getClientConfig(this@RivoRecorderService, callerKey)?.autoRecordEnabled
+                ?: RecorderSettings.isAutoRecordEnabled(this@RivoRecorderService)
+        }
 
         override fun setAutoRecordEnabled(enabled: Boolean) {
-            RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, enabled)
-            DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, enabled)
-            scope.launch {
-                runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
+            val callerUid = Binder.getCallingUid()
+            val callerKey = resolveCallerKey(callerUid)
+            val existing = RecorderSettings.getClientConfig(this@RivoRecorderService, callerKey)
+            val updated = (existing ?: ClientRecorderConfig(
+                autoRecordEnabled = RecorderSettings.isAutoRecordEnabled(this@RivoRecorderService),
+                exactCallTracking = RecorderSettings.isExactCallTracking(this@RivoRecorderService),
+                afterCallNotification = RecorderSettings.isAfterCallNotification(this@RivoRecorderService),
+                autoDeleteShortSec = RecorderSettings.getAutoDeleteShortSec(this@RivoRecorderService),
+                autoDeleteDays = RecorderSettings.getAutoDeleteDays(this@RivoRecorderService),
+            )).copy(autoRecordEnabled = enabled)
+            RecorderSettings.setClientConfig(this@RivoRecorderService, callerKey, updated)
+            if (shouldClientControlGlobalDaemon(callerKey, callerUid)) {
+                RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, enabled)
+                DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, enabled)
+                scope.launch {
+                    runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
+                }
             }
         }
 
@@ -296,36 +391,61 @@ class RivoRecorderService : Service() {
             autoDeleteShortSec: Int,
             autoDeleteDays: Int
         ) {
-            RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
-            DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
-            RecorderSettings.setExactCallTracking(this@RivoRecorderService, exactCallTracking)
-            RecorderSettings.setAfterCallNotification(this@RivoRecorderService, afterCallNotification)
-            RecorderSettings.setAutoDeleteShortSec(this@RivoRecorderService, autoDeleteShortSec)
-            RecorderSettings.setAutoDeleteDays(this@RivoRecorderService, autoDeleteDays)
+            val callerUid = Binder.getCallingUid()
+            val callerKey = resolveCallerKey(callerUid)
+            val cfg = ClientRecorderConfig(
+                autoRecordEnabled = autoRecordEnabled,
+                exactCallTracking = exactCallTracking,
+                afterCallNotification = afterCallNotification,
+                autoDeleteShortSec = autoDeleteShortSec,
+                autoDeleteDays = autoDeleteDays,
+            )
+            RecorderSettings.setClientConfig(this@RivoRecorderService, callerKey, cfg)
+            if (shouldClientControlGlobalDaemon(callerKey, callerUid)) {
+                RecorderSettings.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
+                DaemonClient.setAutoRecordEnabled(this@RivoRecorderService, autoRecordEnabled)
+                RecorderSettings.setExactCallTracking(this@RivoRecorderService, exactCallTracking)
+                RecorderSettings.setAfterCallNotification(this@RivoRecorderService, afterCallNotification)
+                RecorderSettings.setAutoDeleteShortSec(this@RivoRecorderService, autoDeleteShortSec)
+                RecorderSettings.setAutoDeleteDays(this@RivoRecorderService, autoDeleteDays)
 
-            scope.launch {
-                runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
-                runCatching { DaemonClient.syncTracking(this@RivoRecorderService, exactCallTracking) }
+                scope.launch {
+                    runCatching { DaemonClient.syncMode(this@RivoRecorderService) }
+                    runCatching { DaemonClient.syncTracking(this@RivoRecorderService, exactCallTracking) }
+                }
+            } else {
+                Log.i(TAG, "Isolated syncConfig for non-default caller=$callerKey (uid=$callerUid)")
             }
         }
 
         override fun skipCurrentCall() {
             val callerUid = Binder.getCallingUid()
             Log.i(TAG, "AIDL skipCurrentCall: uid=$callerUid")
-            synchronized(sessionLock) {
+            val prevOwnerUid = synchronized(sessionLock) {
                 if (activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
                     Log.w(TAG, "AIDL skipCurrentCall refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                    notifyError(
+                        RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER,
+                        "Active recording is owned by another app",
+                        targetUid = callerUid,
+                    )
                     return
                 }
+                val owner = activeSessionOwnerUid
                 skipRequestedForActiveCall = true
                 isRecordingActive = false
+                isRecordingPaused = false
                 recordingStartTime = 0L
+                accumulatedDurationMs = 0L
                 currentRecfile = null
                 activeNotificationText = null
                 activeSessionOwnerUid = 0
+                activeSessionOwnerKey = null
+                activeSessionShortSecOverride = null
+                owner
             }
             dismissNotification()
-            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
+            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null, targetUid = prevOwnerUid)
             scope.launch {
                 runCatching { DaemonClient.skipCurrentCall(this@RivoRecorderService) }
             }
@@ -368,6 +488,8 @@ class RivoRecorderService : Service() {
         }
 
         override fun listRecordingNames(): Array<String> {
+            val callerUid = Binder.getCallingUid()
+            val callerKey = resolveCallerKey(callerUid)
             if (reconcileInFlight.compareAndSet(false, true)) {
                 scope.launch {
                     try {
@@ -378,7 +500,12 @@ class RivoRecorderService : Service() {
                 }
             }
             return try {
-                RecorderSettings.listRecordingNames(this@RivoRecorderService).toTypedArray()
+                val names = if (callerUid == Process.myUid()) {
+                    RecorderSettings.listRecordingNames(this@RivoRecorderService)
+                } else {
+                    RecorderSettings.listRecordingNamesForClient(this@RivoRecorderService, callerKey)
+                }
+                names.toTypedArray()
             } catch (e: Exception) {
                 Log.e(TAG, "AIDL listRecordingNames error", e)
                 emptyArray()
@@ -387,23 +514,54 @@ class RivoRecorderService : Service() {
 
         override fun openRecordingFd(fileName: String?): ParcelFileDescriptor? {
             if (fileName.isNullOrBlank()) return null
-            return RecorderSettings.openRecordingPfd(this@RivoRecorderService, fileName)
+            val callerUid = Binder.getCallingUid()
+            return if (callerUid == Process.myUid()) {
+                RecorderSettings.openRecordingPfd(this@RivoRecorderService, fileName)
+            } else {
+                RecorderSettings.openRecordingPfdForClient(
+                    this@RivoRecorderService,
+                    fileName,
+                    resolveCallerKey(callerUid),
+                )
+            }
         }
 
         override fun deleteRecordingByName(fileName: String?): Boolean {
             if (fileName.isNullOrBlank()) return false
-            return RecorderSettings.deleteRecordingByName(this@RivoRecorderService, fileName)
+            val callerUid = Binder.getCallingUid()
+            return if (callerUid == Process.myUid()) {
+                RecorderSettings.deleteRecordingByName(this@RivoRecorderService, fileName)
+            } else {
+                RecorderSettings.deleteRecordingByNameForClient(
+                    this@RivoRecorderService,
+                    fileName,
+                    resolveCallerKey(callerUid),
+                )
+            }
         }
 
         override fun cleanupOlderThanDays(maxAgeDays: Int): Int {
-            return RecorderSettings.runRetentionCleanup(
-                this@RivoRecorderService,
-                maxAgeDaysOverride = maxAgeDays
-            )
+            val callerUid = Binder.getCallingUid()
+            return if (callerUid == Process.myUid()) {
+                RecorderSettings.runRetentionCleanup(
+                    this@RivoRecorderService,
+                    maxAgeDaysOverride = maxAgeDays
+                )
+            } else {
+                RecorderSettings.runRetentionCleanupForClient(
+                    this@RivoRecorderService,
+                    callerKey = resolveCallerKey(callerUid),
+                    maxAgeDaysOverride = maxAgeDays,
+                )
+            }
         }
 
         override fun getLiveAudioLevel(): Int {
-            if (!synchronized(sessionLock) { isRecordingActive }) return 0
+            val callerUid = Binder.getCallingUid()
+            val canRead = synchronized(sessionLock) {
+                isRecordingActive && !isRecordingPaused && canInspectActiveSessionLocked(callerUid)
+            }
+            if (!canRead) return 0
             return try {
                 runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(1_500L) {
@@ -441,16 +599,19 @@ class RivoRecorderService : Service() {
 
         override fun registerCallback(callback: IRecorderCallback?) {
             if (callback == null) return
-            callbacks.register(callback)
+            val callerUid = Binder.getCallingUid()
+            callbacks.register(callback, callerUid)
             val (stateCode, durationMs, file) = synchronized(sessionLock) {
-                val active = isRecordingActive
-                val elapsed = if (active && recordingStartTime > 0L) {
-                    SystemClock.elapsedRealtime() - recordingStartTime
-                } else 0L
+                val visible = isRecordingActive && canInspectActiveSessionLocked(callerUid)
+                val code = when {
+                    !visible -> RecordCompanionContract.STATE_IDLE
+                    isRecordingPaused -> RecordCompanionContract.STATE_PAUSED
+                    else -> RecordCompanionContract.STATE_RECORDING
+                }
                 Triple(
-                    if (active) RecordCompanionContract.STATE_RECORDING else RecordCompanionContract.STATE_IDLE,
-                    elapsed,
-                    currentRecfile
+                    code,
+                    if (visible) currentDurationMsLocked() else 0L,
+                    if (visible) currentRecfile else null,
                 )
             }
             runCatching { callback.onStateChanged(stateCode, durationMs, file) }
@@ -459,6 +620,17 @@ class RivoRecorderService : Service() {
         override fun unregisterCallback(callback: IRecorderCallback?) {
             if (callback == null) return
             callbacks.unregister(callback)
+        }
+
+        override fun pauseRecording(): Boolean = pauseRecordingInternal(Binder.getCallingUid())
+
+        override fun resumeRecording(): Boolean = resumeRecordingInternal(Binder.getCallingUid())
+
+        override fun isPaused(): Boolean {
+            val callerUid = Binder.getCallingUid()
+            return synchronized(sessionLock) {
+                isRecordingActive && isRecordingPaused && canInspectActiveSessionLocked(callerUid)
+            }
         }
     }
 
@@ -613,15 +785,22 @@ class RivoRecorderService : Service() {
                         contactName = activeCallContactName,
                         recfile = resolvedRecfile,
                         skipped = skipRequestedForActiveCall,
+                        ownerUid = activeSessionOwnerUid,
+                        ownerKey = activeSessionOwnerKey,
+                        minShortSecOverride = activeSessionShortSecOverride,
                     )
                     isRecordingActive = false
+                    isRecordingPaused = false
                     recordingStartTime = 0L
+                    accumulatedDurationMs = 0L
                     activeCallPhoneNumber = null
                     activeCallContactName = null
                     currentRecfile = null
                     skipRequestedForActiveCall = false
                     activeNotificationText = null
                     activeSessionOwnerUid = 0
+                    activeSessionOwnerKey = null
+                    activeSessionShortSecOverride = null
                     snap
                 }
                 Log.i(TAG, "ACTION_CALL_ENDED: recfile=${snapshot.recfile}, incoming=${snapshot.incoming}, test=$isTest, skipped=${snapshot.skipped}")
@@ -629,7 +808,7 @@ class RivoRecorderService : Service() {
                 if (!isTest && !snapshot.skipped && !snapshot.recfile.isNullOrBlank()) {
                     activeForegroundTasks.incrementAndGet()
                     promoteToForeground(buildNotification(getString(R.string.rec_notif_finalizing), ongoing = true))
-                    notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile)
+                    notifyStateChanged(RecordCompanionContract.STATE_FINALIZING, 0L, snapshot.recfile, targetUid = snapshot.ownerUid)
                     scope.launch {
                         try {
                             val outcome = RecordingCollector.collect(
@@ -638,19 +817,21 @@ class RivoRecorderService : Service() {
                                 incoming = snapshot.incoming,
                                 knownPhone = snapshot.phoneNumber,
                                 knownContact = snapshot.contactName,
+                                minShortSecOverride = snapshot.minShortSecOverride,
+                                ownerKey = snapshot.ownerKey,
                             )
                             if (outcome != null) {
-                                notifyRecordingReady(outcome.fileName)
+                                notifyRecordingReady(outcome.fileName, targetUid = snapshot.ownerUid)
                                 OemReadinessHelper.notifyCompanionStatusChanged(this@RivoRecorderService)
                             }
                         } finally {
-                            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
+                            notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null, targetUid = snapshot.ownerUid)
                             activeForegroundTasks.decrementAndGet()
                             stopForegroundAndSelf(startId)
                         }
                     }
                 } else {
-                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null)
+                    notifyStateChanged(RecordCompanionContract.STATE_IDLE, 0L, null, targetUid = snapshot.ownerUid)
                     stopForegroundAndSelf(startId)
                 }
             }
@@ -723,6 +904,110 @@ class RivoRecorderService : Service() {
     private fun recordingText(label: String): String =
         if (label.isNotBlank()) getString(R.string.rec_notif_recording_named, label)
         else getString(R.string.service_notification_recording)
+
+    private fun pausedText(label: String): String =
+        if (label.isNotBlank()) getString(R.string.rec_notif_paused_named, label)
+        else getString(R.string.rec_notif_paused)
+
+    private fun resolveCallerKey(callerUid: Int): String =
+        CallerVerifier.resolveAuthorizedPackage(this, callerUid) ?: "uid:$callerUid"
+
+    private fun shouldClientControlGlobalDaemon(callerKey: String, callerUid: Int): Boolean {
+        if (callerUid == Process.myUid()) return true
+        val ownerMatches = synchronized(sessionLock) {
+            activeSessionOwnerUid != 0 && activeSessionOwnerUid == callerUid
+        }
+        if (ownerMatches) return true
+        val defaultDialer = runCatching {
+            getSystemService(TelecomManager::class.java)?.defaultDialerPackage
+        }.getOrNull()
+        return defaultDialer.isNullOrBlank() || defaultDialer == callerKey
+    }
+
+    private fun canInspectActiveSessionLocked(callerUid: Int): Boolean =
+        activeSessionOwnerUid == 0 || activeSessionOwnerUid == callerUid || callerUid == Process.myUid()
+
+    private fun currentDurationMsLocked(): Long {
+        if (!isRecordingActive) return 0L
+        if (isRecordingPaused) return accumulatedDurationMs
+        val running = if (recordingStartTime > 0L) {
+            (SystemClock.elapsedRealtime() - recordingStartTime).coerceAtLeast(0L)
+        } else 0L
+        return accumulatedDurationMs + running
+    }
+
+    private fun pauseRecordingInternal(callerUid: Int): Boolean {
+        Log.i(TAG, "AIDL pauseRecording: uid=$callerUid")
+        synchronized(sessionLock) {
+            if (!isRecordingActive) return false
+            if (activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
+                Log.w(TAG, "AIDL pauseRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                notifyError(
+                    RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER,
+                    "Active recording is owned by another app",
+                    targetUid = callerUid,
+                )
+                return false
+            }
+            if (isRecordingPaused) return true
+        }
+        val ok = runCatching {
+            runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(3_000L) { DaemonClient.pauseRecording(this@RivoRecorderService) } ?: false
+            }
+        }.getOrDefault(false)
+        if (!ok) return false
+
+        val (title, durationMs, recfile, ownerUid) = synchronized(sessionLock) {
+            if (!isRecordingActive) return false
+            if (!isRecordingPaused && recordingStartTime > 0L) {
+                accumulatedDurationMs += (SystemClock.elapsedRealtime() - recordingStartTime).coerceAtLeast(0L)
+            }
+            recordingStartTime = 0L
+            isRecordingPaused = true
+            val label = activeCallContactName ?: activeCallPhoneNumber ?: ""
+            Quad(pausedText(label), accumulatedDurationMs, currentRecfile, activeSessionOwnerUid)
+        }
+        showRecordingNotification(title)
+        notifyStateChanged(RecordCompanionContract.STATE_PAUSED, durationMs, recfile, targetUid = ownerUid)
+        return true
+    }
+
+    private fun resumeRecordingInternal(callerUid: Int): Boolean {
+        Log.i(TAG, "AIDL resumeRecording: uid=$callerUid")
+        synchronized(sessionLock) {
+            if (!isRecordingActive) return false
+            if (activeSessionOwnerUid != 0 && activeSessionOwnerUid != callerUid) {
+                Log.w(TAG, "AIDL resumeRecording refused: active session owned by uid=$activeSessionOwnerUid (caller=$callerUid)")
+                notifyError(
+                    RecordCompanionContract.ERROR_SESSION_OWNED_BY_OTHER,
+                    "Active recording is owned by another app",
+                    targetUid = callerUid,
+                )
+                return false
+            }
+            if (!isRecordingPaused) return true
+        }
+        val ok = runCatching {
+            runBlocking(Dispatchers.IO) {
+                withTimeoutOrNull(3_000L) { DaemonClient.resumeRecording(this@RivoRecorderService) } ?: false
+            }
+        }.getOrDefault(false)
+        if (!ok) return false
+
+        val (title, durationMs, recfile, ownerUid) = synchronized(sessionLock) {
+            if (!isRecordingActive) return false
+            isRecordingPaused = false
+            recordingStartTime = SystemClock.elapsedRealtime()
+            val label = activeCallContactName ?: activeCallPhoneNumber ?: ""
+            Quad(recordingText(label), accumulatedDurationMs, currentRecfile, activeSessionOwnerUid)
+        }
+        showRecordingNotification(title)
+        notifyStateChanged(RecordCompanionContract.STATE_RECORDING, durationMs, recfile, targetUid = ownerUid)
+        return true
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private fun showRecordingNotification(text: String) {
         synchronized(sessionLock) { activeNotificationText = text }
@@ -820,12 +1105,15 @@ class RivoRecorderService : Service() {
         manager.notify(WATCHDOG_NOTIFICATION_ID, notif)
     }
 
-    private fun broadcastCallbacks(action: (IRecorderCallback) -> Unit) {
+    private fun broadcastCallbacks(targetUid: Int = 0, action: (IRecorderCallback) -> Unit) {
         synchronized(callbacks) {
             val count = callbacks.beginBroadcast()
             try {
                 for (i in 0 until count) {
-                    runCatching { action(callbacks.getBroadcastItem(i)) }
+                    val cookieUid = callbacks.getBroadcastCookie(i) as? Int ?: 0
+                    if (targetUid == 0 || cookieUid == targetUid || cookieUid == Process.myUid()) {
+                        runCatching { action(callbacks.getBroadcastItem(i)) }
+                    }
                 }
             } finally {
                 callbacks.finishBroadcast()
@@ -833,16 +1121,21 @@ class RivoRecorderService : Service() {
         }
     }
 
-    private fun notifyStateChanged(stateCode: Int, durationMs: Long, activeFileName: String?) {
-        broadcastCallbacks { it.onStateChanged(stateCode, durationMs, activeFileName) }
+    private fun notifyStateChanged(
+        stateCode: Int,
+        durationMs: Long,
+        activeFileName: String?,
+        targetUid: Int = 0,
+    ) {
+        broadcastCallbacks(targetUid) { it.onStateChanged(stateCode, durationMs, activeFileName) }
     }
 
-    private fun notifyRecordingReady(fileName: String) {
-        broadcastCallbacks { it.onRecordingReady(fileName) }
+    private fun notifyRecordingReady(fileName: String, targetUid: Int = 0) {
+        broadcastCallbacks(targetUid) { it.onRecordingReady(fileName) }
     }
 
-    private fun notifyError(errorCode: Int, message: String?) {
-        broadcastCallbacks { it.onError(errorCode, message) }
+    private fun notifyError(errorCode: Int, message: String?, targetUid: Int = 0) {
+        broadcastCallbacks(targetUid) { it.onError(errorCode, message) }
     }
 
     override fun onDestroy() {

@@ -18,6 +18,7 @@ class RecordCompanionClientTest {
         assertEquals(RecordingState.IDLE, RecordingState.fromCode(RecordCompanionContract.STATE_IDLE))
         assertEquals(RecordingState.RECORDING, RecordingState.fromCode(RecordCompanionContract.STATE_RECORDING))
         assertEquals(RecordingState.FINALIZING, RecordingState.fromCode(RecordCompanionContract.STATE_FINALIZING))
+        assertEquals(RecordingState.PAUSED, RecordingState.fromCode(RecordCompanionContract.STATE_PAUSED))
         assertEquals(RecordingState.IDLE, RecordingState.fromCode(999))
     }
 

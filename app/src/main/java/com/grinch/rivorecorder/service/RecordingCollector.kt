@@ -45,6 +45,8 @@ object RecordingCollector {
         knownPhone: String? = null,
         knownContact: String? = null,
         runRetentionCleanup: Boolean = true,
+        minShortSecOverride: Int? = null,
+        ownerKey: String? = null,
     ): CollectOutcome? {
         if (recfile.isBlank()) return null
 
@@ -72,6 +74,8 @@ object RecordingCollector {
                 knownPhone = knownPhone,
                 knownContact = knownContact,
                 runRetentionCleanup = runRetentionCleanup,
+                minShortSecOverride = minShortSecOverride,
+                ownerKey = ownerKey,
             )
             if (outcome != null) {
                 synchronized(recentlyCollected) {
@@ -120,6 +124,8 @@ object RecordingCollector {
         knownPhone: String?,
         knownContact: String?,
         runRetentionCleanup: Boolean = true,
+        minShortSecOverride: Int? = null,
+        ownerKey: String? = null,
     ): CollectOutcome? {
         val resolvedIncoming = incoming ?: parseIncomingFromRecfile(recfile)
         val recTimestampMs = parseTimestampMs(recfile) ?: System.currentTimeMillis()
@@ -166,7 +172,7 @@ object RecordingCollector {
                 return null
             }
 
-            val minShortSec = RecorderSettings.getAutoDeleteShortSec(context)
+            val minShortSec = minShortSecOverride ?: RecorderSettings.getAutoDeleteShortSec(context)
             if (minShortSec > 0 && durationSec < minShortSec.toLong()) {
                 Log.i(TAG, "Dropping short call (${durationSec}s < ${minShortSec}s): $fileName")
                 DaemonClient.deleteRecording(context, recfile)
@@ -177,6 +183,9 @@ object RecordingCollector {
             if (savedLocation == null) {
                 Log.e(TAG, "Failed to save muxed recording $fileName to storage")
                 return null
+            }
+            if (!ownerKey.isNullOrBlank()) {
+                RecorderSettings.setStagedRecordingOwner(context, fileName, ownerKey)
             }
 
             Log.i(TAG, "Recording staged: $savedLocation (${tempFile.length()} bytes, ${durationSec}s)")

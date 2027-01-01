@@ -28,10 +28,19 @@ final class LevelTap implements AudioCapture {
     private final AudioCapture inner;
     private final Listener listener;
     private final short[] samples = new short[AudioConfig.MAX_READ_SIZE / AudioConfig.BYTES_PER_SAMPLE];
+    private volatile boolean paused;
 
     LevelTap(AudioCapture inner, Listener listener) {
         this.inner = inner;
         this.listener = listener;
+    }
+
+    void setPaused(boolean paused) {
+        this.paused = paused;
+    }
+
+    boolean isPaused() {
+        return paused;
     }
 
     @Override
@@ -51,8 +60,18 @@ final class LevelTap implements AudioCapture {
 
     @Override
     public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo) {
-        int r = inner.read(outDirectBuffer, outBufferInfo);
-        if (r > 0) {
+        while (true) {
+            int r = inner.read(outDirectBuffer, outBufferInfo);
+            if (r <= 0) {
+                return r;
+            }
+            if (paused) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return -1;
+                }
+                outDirectBuffer.clear();
+                continue;
+            }
             try {
                 int count = Math.min(r / AudioConfig.BYTES_PER_SAMPLE, samples.length);
                 ByteBuffer view = outDirectBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -63,7 +82,7 @@ final class LevelTap implements AudioCapture {
             } catch (Throwable ignored) {
                 // A look that fails must not cost the recording.
             }
+            return r;
         }
-        return r;
     }
 }

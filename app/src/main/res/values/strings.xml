@@ -255,6 +255,8 @@
 
     <!-- Recording notification -->
     <string name="rec_notif_recording_named">Recording call (%1$s)…</string>
+    <string name="rec_notif_paused">Call recording paused</string>
+    <string name="rec_notif_paused_named">Recording paused (%1$s)</string>
     <string name="rec_notif_active">Record Companion active…</string>
     <string name="rec_notif_taking_message">Taking voicemail message…</string>
     <string name="rec_notif_message_recorded">Voicemail message recorded…</string>

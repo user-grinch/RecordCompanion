@@ -56,7 +56,7 @@ If your app and active signing certificate are already approved, `REQUEST_ACCESS
 ```kotlin
 lifecycleScope.launch {
     client.recordingState.collect { snapshot ->
-        // snapshot.state: IDLE, RECORDING, FINALIZING
+        // snapshot.state: IDLE, RECORDING, PAUSED, FINALIZING
         // snapshot.durationMs, snapshot.activeFileName
     }
 }
@@ -88,6 +88,8 @@ client.syncConfig(
 )
 
 val code = client.startRecording(phoneNumber, contactName, isIncoming)
+client.pauseRecording()
+client.resumeRecording()
 val stagedFile = client.stopRecording()
 client.skipCurrentCall()
 ```
@@ -117,8 +119,8 @@ Call `client.close()` when your dialer is done with the client.
 
 - **Consent & cert pinning:** `RequestAccessActivity` reads the caller package strictly from `Activity.getCallingPackage()`, blocks overlays/tapjacking, and pins the caller's active APK SHA-256 certificate (`apkContentsSigners`). Every Binder call verifies both package name and certificate.
 - **Revocation:** Users can revoke any authorized app at any time in **Record Companion -> Settings -> Authorized apps**.
-- **Session ownership:** Manual recordings started via `startRecording(...)` belong to the calling UID. Another authorized dialer cannot overwrite metadata, stop, or skip a session owned by a different app.
-- **Multiple dialers:** `STATUS_CHANGED` is sent explicitly (`setPackage`) to every authorized app. Only the active default dialer (`ROLE_DIALER`) should call `syncConfig(...)` and `deleteRecordingByName(...)`; secondary apps (e.g. backup tools) should read via `openRecordingFd` without deleting, or rely on **Settings -> External sync folder (SAF)**.
+- **Session ownership & isolation:** Recordings started via `startRecording(...)` belong to the calling app. Another authorized app cannot overwrite metadata, pause, resume, stop, skip, inspect state/duration/level, or receive callbacks/staged files for a session owned by a different app.
+- **Per-app config isolation:** `syncConfig(...)` and `setAutoRecordEnabled(...)` are stored per authorized app package so one client cannot overwrite another client's preferences. Only the active default dialer (`ROLE_DIALER`) or active session owner updates the global daemon defaults.
 
 ## Client API Reference
 
@@ -130,7 +132,8 @@ Call `client.close()` when your dialer is done with the client.
 | `bind()` / `unbind()` / `close()` | `Boolean` / `Unit` | Manages the service connection, push callback, and broadcast receiver. |
 | `isAdbConnected()` | `Boolean` | `true` when the shell capture daemon is running. |
 | `isRecording()` / `getRecordingDurationMs()` | `Boolean` / `Long` | Active recording status and elapsed duration. |
-| `startRecording(phone, name, isIncoming)` | `Int` | `0` = started, `-1` = refused/busy, `-2` = daemon offline. |
+| `startRecording(phone, name, isIncoming)` | `Int` | `0` = started/resumed, `-1` = refused/busy, `-2` = daemon offline. |
+| `pauseRecording()` / `resumeRecording()` / `isPaused()` | `Boolean` | Pauses/resumes an active recording mid-call without closing the file. |
 | `stopRecording()` | `String?` | Stops recording and returns the staged filename. |
 | `skipCurrentCall()` | `Boolean` | Skips recording the active call. |
 | `syncConfig(config)` / `setAutoRecordEnabled(b)` | `Boolean` | Syncs recording preferences and retention rules. |

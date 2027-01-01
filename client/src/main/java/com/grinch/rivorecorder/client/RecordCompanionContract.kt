@@ -24,6 +24,7 @@ object RecordCompanionContract {
     const val STATE_IDLE = 0
     const val STATE_RECORDING = 1
     const val STATE_FINALIZING = 2
+    const val STATE_PAUSED = 3
 
     const val ERROR_UNKNOWN = 0
     const val ERROR_DAEMON_OFFLINE = 1
